@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/kitt-visualizer",
+    "apps/kitt-vst",
+    "crates/retrowave-au-bridge",
+    "crates/retrowave-audio-io",
+    "crates/retrowave-dsp",
+]
+
+[workspace.dependencies]
+ringbuf = "0.4"
+heapless = "0.8"
+cpal = "0.15"

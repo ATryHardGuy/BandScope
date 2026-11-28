@@ -1,0 +1,13 @@
+[package]
+name = "kitt-visualizer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+retrowave-audio-io = { path = "../../crates/retrowave-audio-io" }
+retrowave-dsp = { path = "../../crates/retrowave-dsp" }
+cpal.workspace = true
+slint = "1.8"
+
+[build-dependencies]
+slint-build = "1.8"

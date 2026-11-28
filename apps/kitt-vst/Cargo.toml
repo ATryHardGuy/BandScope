@@ -1,0 +1,21 @@
+[package]
+name = "kitt-vst"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "kitt-standalone"
+path = "src/bin/standalone.rs"
+
+[dependencies]
+retrowave-dsp = { path = "../../crates/retrowave-dsp" }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+egui = "0.29"
+eframe = "0.29"
+cpal = "0.15"
+rtrb = "0.3"
+nanomp3 = "0.2.0"

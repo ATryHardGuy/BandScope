@@ -1,0 +1,12 @@
+[package]
+name = "retrowave-audio-io"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ringbuf.workspace = true
+heapless.workspace = true
+
+[features]
+default = ["std"]
+std = []

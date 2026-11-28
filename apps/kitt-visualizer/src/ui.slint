@@ -1,0 +1,96 @@
+export component LedSegment inherits Rectangle {
+    in property <bool> active: false;
+    width: 50px;
+    height: 12px;
+    border-radius: 2px;
+    
+    // KITT Red: Harsh, bright red when on. Almost black when off.
+    background: active ? #ff0000 : #110000; 
+    
+    // Stronger glow for the "hardware" look
+    drop-shadow-blur: active ? 15px : 0px;
+    drop-shadow-color: #ff0000;
+    
+    animate background { duration: 40ms; }
+    animate drop-shadow-blur { duration: 40ms; }
+}
+
+export component LedColumn inherits VerticalLayout {
+    in property <float> level: 0.0;
+    in property <bool> thinking: false;
+    in property <float> sweep-phase: 0.0;
+    in property <int> column-index: 0;
+    
+    spacing: 4px;
+    alignment: center;
+
+    for i in 8 : LedSegment {
+        active: {
+            if (root.thinking) {
+                // The classic KITT "Scanner" sweep
+                let wave-pos = (root.sweep-phase * 3.0);
+                let dist = abs(wave-pos - root.column-index);
+                return dist < 0.6;
+            } else {
+                return (root.level * 8.0) > i;
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "KITT Voice Box";
+    width: 600px;
+    height: 250px;
+    background: #000000; // Pure black background
+
+    in property <float> bass-level: 0.0;
+    in property <float> mid-level: 0.0;
+    in property <float> high-level: 0.0;
+    in property <bool> is-thinking: false;
+    in property <float> sweep-phase: 0.0;
+
+    // The outer bezel (dark grey frame)
+    Rectangle {
+        background: #1a1a1a;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: #333333;
+        
+        // Inner black screen
+        Rectangle {
+            background: #000000;
+            border-radius: 4px;
+            
+            // Use a layout for the margin/padding
+            VerticalLayout {
+                padding: 4px; 
+                
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 60px; // Wider gap between columns
+                    padding: 20px;
+
+                    LedColumn { 
+                        level: root.bass-level; 
+                        thinking: root.is-thinking;
+                        sweep-phase: root.sweep-phase;
+                        column-index: 0;
+                    }
+                    LedColumn { 
+                        level: root.mid-level; 
+                        thinking: root.is-thinking;
+                        sweep-phase: root.sweep-phase;
+                        column-index: 1;
+                    }
+                    LedColumn { 
+                        level: root.high-level; 
+                        thinking: root.is-thinking;
+                        sweep-phase: root.sweep-phase;
+                        column-index: 2;
+                    }
+                }
+            }
+        }
+    }
+}

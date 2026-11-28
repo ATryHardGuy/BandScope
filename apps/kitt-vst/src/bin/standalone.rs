@@ -1,0 +1,1896 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use eframe::egui;
+use retrowave_dsp::{BandCount, SpectrumAnalyzer};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::f32::consts::PI;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const MAX_BANDS: usize = 12;
+const LIVE_RING_CAPACITY: usize = 16384;
+const FILE_RING_CAPACITY: usize = 65536;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalMode {
+    Off = 0,
+    Hz60 = 1,
+    Hz250 = 2,
+    Hz1000 = 3,
+    Hz4000 = 4,
+    Noise = 5,
+    LiveInput = 6,
+    AudioFile = 7,
+}
+
+impl SignalMode {
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Hz60,
+            2 => Self::Hz250,
+            3 => Self::Hz1000,
+            4 => Self::Hz4000,
+            5 => Self::Noise,
+            6 => Self::LiveInput,
+            7 => Self::AudioFile,
+            _ => Self::Off,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Hz60 => "60 Hz",
+            Self::Hz250 => "250 Hz",
+            Self::Hz1000 => "1 kHz",
+            Self::Hz4000 => "4 kHz",
+            Self::Noise => "White Noise",
+            Self::LiveInput => "Live Input",
+            Self::AudioFile => "Audio File",
+        }
+    }
+
+    fn freq_hz(self) -> Option<f32> {
+        match self {
+            Self::Hz60 => Some(60.0),
+            Self::Hz250 => Some(250.0),
+            Self::Hz1000 => Some(1000.0),
+            Self::Hz4000 => Some(4000.0),
+            Self::Off | Self::Noise | Self::LiveInput | Self::AudioFile => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeterOrientation {
+    Vertical = 0,
+    Horizontal = 1,
+}
+
+impl MeterOrientation {
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Horizontal,
+            _ => Self::Vertical,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vertical => "Vertical",
+            Self::Horizontal => "Horizontal",
+        }
+    }
+}
+
+fn band_count_from_index(idx: usize) -> BandCount {
+    match idx {
+        5 => BandCount::Five,
+        12 => BandCount::Twelve,
+        _ => BandCount::Eight,
+    }
+}
+
+fn level_to_db_value(level: f32) -> f32 {
+    if !level.is_finite() || level <= 1e-6 {
+        -48.0
+    } else {
+        (20.0 * level.log10()).clamp(-48.0, 0.0)
+    }
+}
+
+fn level_to_db_string(level: f32) -> String {
+    format!("{:.0} dB", level_to_db_value(level))
+}
+
+fn format_mm_ss(seconds: f32) -> String {
+    let total_secs = if seconds.is_finite() && seconds > 0.0 {
+        seconds.floor() as u64
+    } else {
+        0
+    };
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+/// Maps normalized meter height (`0.0..=1.0`, corresponding to `-48..0 dB`) to color:
+/// - `< 0.50` (`< -24 dB`): deep crimson
+/// - `0.50..0.81` (`-24..-9 dB`): vivid red
+/// - `0.81..0.94` (`-9..-3 dB`): warm amber
+/// - `>= 0.94` (`>= -3 dB`) or clip zone: bright alert red/orange
+fn segment_color(frac: f32, is_clip_zone: bool) -> egui::Color32 {
+    if is_clip_zone || frac >= 0.94 {
+        egui::Color32::from_rgb(255, 75, 50)
+    } else if frac >= 0.81 {
+        egui::Color32::from_rgb(245, 165, 25)
+    } else if frac >= 0.50 {
+        egui::Color32::from_rgb(210, 42, 35)
+    } else {
+        egui::Color32::from_rgb(125, 18, 22)
+    }
+}
+
+#[derive(Clone)]
+struct DecodedTrack {
+    path: PathBuf,
+    sample_rate: f32,
+    samples: Vec<f32>,
+}
+
+/// Lightweight WAV decoder supporting PCM (8/16/24/32-bit int) and IEEE Float (32-bit),
+/// downmixed to mono `f32` samples.
+fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
+    let mut reader = BufReader::new(file);
+
+    let mut riff_header = [0_u8; 12];
+    reader
+        .read_exact(&mut riff_header)
+        .map_err(|e| format!("Invalid WAV header: {e}"))?;
+    if &riff_header[0..4] != b"RIFF" || &riff_header[8..12] != b"WAVE" {
+        return Err("Not a standard RIFF/WAVE file".to_string());
+    }
+
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut pcm_data: Option<Vec<u8>> = None;
+
+    loop {
+        let mut chunk_hdr = [0_u8; 8];
+        match reader.read_exact(&mut chunk_hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("Error reading WAV chunk: {e}")),
+        }
+
+        let chunk_id = &chunk_hdr[0..4];
+        let chunk_size =
+            u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+
+        if chunk_id == b"fmt " {
+            if chunk_size < 16 {
+                return Err("Malformed WAV fmt chunk".to_string());
+            }
+            let mut fmt_buf = vec![0_u8; chunk_size as usize];
+            reader
+                .read_exact(&mut fmt_buf)
+                .map_err(|e| format!("Failed reading fmt chunk: {e}"))?;
+            audio_format = Some(u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]));
+            channels = Some(u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]));
+            sample_rate = Some(u32::from_le_bytes([
+                fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7],
+            ]));
+            bits_per_sample = Some(u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]));
+        } else if chunk_id == b"data" {
+            let mut data_buf = vec![0_u8; chunk_size as usize];
+            reader
+                .read_exact(&mut data_buf)
+                .map_err(|e| format!("Failed reading WAV data chunk: {e}"))?;
+            pcm_data = Some(data_buf);
+        } else {
+            reader
+                .seek(SeekFrom::Current(chunk_size as i64))
+                .map_err(|e| format!("Failed skipping WAV chunk: {e}"))?;
+        }
+
+        if chunk_size % 2 == 1 {
+            let _ = reader.seek(SeekFrom::Current(1));
+        }
+    }
+
+    let fmt_code = audio_format.ok_or_else(|| "Missing WAV fmt chunk".to_string())?;
+    let ch = channels
+        .ok_or_else(|| "Missing WAV channel count".to_string())?
+        .max(1) as usize;
+    let sr = sample_rate.ok_or_else(|| "Missing WAV sample rate".to_string())? as f32;
+    let bps = bits_per_sample.ok_or_else(|| "Missing WAV bit depth".to_string())?;
+    let raw = pcm_data.ok_or_else(|| "Missing WAV data chunk".to_string())?;
+
+    let mut mono = Vec::new();
+    match (fmt_code, bps) {
+        (1, 8) => {
+            for frame in raw.chunks(ch) {
+                if frame.len() < ch {
+                    break;
+                }
+                let mut sum = 0.0_f32;
+                for &b in frame {
+                    sum += (b as f32 - 128.0) / 128.0;
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        (1, 16) => {
+            let bytes_per_sample = 2_usize;
+            for frame in raw.chunks(ch * bytes_per_sample) {
+                if frame.len() < ch * bytes_per_sample {
+                    break;
+                }
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let idx = c * 2;
+                    let s = i16::from_le_bytes([frame[idx], frame[idx + 1]]) as f32 / 32768.0;
+                    sum += s;
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        (1, 24) => {
+            let bytes_per_sample = 3_usize;
+            for frame in raw.chunks(ch * bytes_per_sample) {
+                if frame.len() < ch * bytes_per_sample {
+                    break;
+                }
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let idx = c * 3;
+                    let sign = if frame[idx + 2] & 0x80 != 0 {
+                        0xFF_u32
+                    } else {
+                        0_u32
+                    };
+                    let val = ((sign << 24)
+                        | ((frame[idx + 2] as u32) << 16)
+                        | ((frame[idx + 1] as u32) << 8)
+                        | (frame[idx] as u32)) as i32;
+                    sum += (val as f32) / 8_388_608.0;
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        (1, 32) => {
+            let bytes_per_sample = 4_usize;
+            for frame in raw.chunks(ch * bytes_per_sample) {
+                if frame.len() < ch * bytes_per_sample {
+                    break;
+                }
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let idx = c * 4;
+                    let val = i32::from_le_bytes([
+                        frame[idx],
+                        frame[idx + 1],
+                        frame[idx + 2],
+                        frame[idx + 3],
+                    ]);
+                    sum += (val as f32) / 2_147_483_648.0;
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        (3, 32) => {
+            let bytes_per_sample = 4_usize;
+            for frame in raw.chunks(ch * bytes_per_sample) {
+                if frame.len() < ch * bytes_per_sample {
+                    break;
+                }
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let idx = c * 4;
+                    let s = f32::from_le_bytes([
+                        frame[idx],
+                        frame[idx + 1],
+                        frame[idx + 2],
+                        frame[idx + 3],
+                    ]);
+                    sum += if s.is_finite() { s } else { 0.0 };
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        _ => {
+            return Err(format!(
+                "Unsupported WAV encoding (format={fmt_code}, bits={bps})."
+            ));
+        }
+    }
+
+    if mono.is_empty() {
+        return Err("WAV file contains no audio frames".to_string());
+    }
+
+    Ok(DecodedTrack {
+        path: path.to_path_buf(),
+        sample_rate: sr,
+        samples: mono,
+    })
+}
+
+/// MP3 decoder using pure-Rust `nanomp3::Reader::<_, f32>`, downmixed to mono `f32`.
+fn decode_mp3_mono(path: &Path) -> Result<DecodedTrack, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open MP3 file: {e}"))?;
+    let mut reader = nanomp3::Reader::<_, f32>::new(BufReader::new(file))
+        .map_err(|e| format!("Failed to initialize MP3 decoder: {e:?}"))?;
+
+    let channels: usize = match reader.channels() {
+        Some(nanomp3::Channels::Mono) => 1,
+        Some(_) => 2,
+        None => 1,
+    };
+    let sample_rate = reader.sample_rate().max(1) as f32;
+    let mut interleaved = Vec::new();
+    let mut chunk = vec![0.0_f32; 4096 * channels];
+
+    loop {
+        let read_samples = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("Error decoding MP3 stream: {e:?}"))?;
+        if read_samples == 0 {
+            break;
+        }
+        interleaved.extend_from_slice(&chunk[..read_samples]);
+    }
+
+    if interleaved.is_empty() {
+        return Err("MP3 file contains no decoded audio samples".to_string());
+    }
+
+    let mut mono = Vec::with_capacity(interleaved.len() / channels);
+    for frame in interleaved.chunks(channels) {
+        if frame.len() < channels {
+            break;
+        }
+        let mut sum = 0.0_f32;
+        for &s in frame {
+            sum += if s.is_finite() { s } else { 0.0 };
+        }
+        mono.push(sum / channels as f32);
+    }
+
+    if mono.is_empty() {
+        return Err("MP3 file contains no mono frames".to_string());
+    }
+
+    Ok(DecodedTrack {
+        path: path.to_path_buf(),
+        sample_rate,
+        samples: mono,
+    })
+}
+
+fn load_audio_file_mono(path: &Path) -> Result<DecodedTrack, String> {
+    if !path.exists() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "wav" => decode_wav_mono(path),
+        "mp3" => decode_mp3_mono(path),
+        _ => Err(format!(
+            "Unsupported extension '.{ext}'. Drop or enter a .wav or .mp3 file."
+        )),
+    }
+}
+
+fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for dev in devices {
+            if let Ok(name) = dev.name() {
+                if !name.trim().is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+struct SharedState {
+    mode: AtomicUsize,
+    band_count: AtomicUsize,
+    orientation: AtomicUsize,
+    gain_bits: AtomicU32,
+    levels: [AtomicU32; MAX_BANDS],
+    peaks: [AtomicU32; MAX_BANDS],
+    held_peaks: [AtomicU32; MAX_BANDS],
+    hold_peaks: AtomicBool,
+    reset_peaks_flag: AtomicBool,
+    running: AtomicBool,
+    file_paused: AtomicBool,
+    file_loop: AtomicBool,
+    reload_file_flag: AtomicBool,
+    seek_norm_bits: AtomicU32,
+    seek_request_flag: AtomicBool,
+    playback_pos_sec_bits: AtomicU32,
+    track_duration_sec_bits: AtomicU32,
+    selected_input_device: Mutex<Option<String>>,
+    restart_live_input_flag: AtomicBool,
+    file_path: Mutex<String>,
+    input_status: Mutex<String>,
+    file_status: Mutex<String>,
+    loaded_track: Mutex<Option<Arc<DecodedTrack>>>,
+    track_tx: Mutex<Option<Producer<Arc<DecodedTrack>>>>,
+}
+
+impl SharedState {
+    fn new(track_tx: Producer<Arc<DecodedTrack>>) -> Self {
+        Self {
+            mode: AtomicUsize::new(SignalMode::Hz250 as usize),
+            band_count: AtomicUsize::new(BandCount::Eight as usize),
+            orientation: AtomicUsize::new(MeterOrientation::Vertical as usize),
+            gain_bits: AtomicU32::new(0.5_f32.to_bits()),
+            levels: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            peaks: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            held_peaks: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            hold_peaks: AtomicBool::new(false),
+            reset_peaks_flag: AtomicBool::new(false),
+            running: AtomicBool::new(true),
+            file_paused: AtomicBool::new(false),
+            file_loop: AtomicBool::new(true),
+            reload_file_flag: AtomicBool::new(false),
+            seek_norm_bits: AtomicU32::new(0.0_f32.to_bits()),
+            seek_request_flag: AtomicBool::new(false),
+            playback_pos_sec_bits: AtomicU32::new(0.0_f32.to_bits()),
+            track_duration_sec_bits: AtomicU32::new(0.0_f32.to_bits()),
+            selected_input_device: Mutex::new(None),
+            restart_live_input_flag: AtomicBool::new(false),
+            file_path: Mutex::new(String::new()),
+            input_status: Mutex::new(String::from("Generator ready")),
+            file_status: Mutex::new(String::from(
+                "No audio file loaded (drop .wav/.mp3 or enter path)",
+            )),
+            loaded_track: Mutex::new(None),
+            track_tx: Mutex::new(Some(track_tx)),
+        }
+    }
+
+    fn set_selected_input_device(&self, dev: Option<String>) {
+        if let Ok(mut guard) = self.selected_input_device.lock() {
+            *guard = dev;
+        }
+        self.restart_live_input_flag.store(true, Ordering::Release);
+    }
+
+    fn selected_input_device(&self) -> Option<String> {
+        self.selected_input_device
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    fn set_mode(&self, mode: SignalMode) {
+        self.mode.store(mode as usize, Ordering::Relaxed);
+    }
+
+    fn mode(&self) -> SignalMode {
+        SignalMode::from_index(self.mode.load(Ordering::Relaxed))
+    }
+
+    fn set_band_count(&self, count: BandCount) {
+        self.band_count.store(count as usize, Ordering::Relaxed);
+    }
+
+    fn band_count(&self) -> BandCount {
+        band_count_from_index(self.band_count.load(Ordering::Relaxed))
+    }
+
+    fn set_orientation(&self, orientation: MeterOrientation) {
+        self.orientation
+            .store(orientation as usize, Ordering::Relaxed);
+    }
+
+    fn orientation(&self) -> MeterOrientation {
+        MeterOrientation::from_index(self.orientation.load(Ordering::Relaxed))
+    }
+
+    fn set_gain(&self, gain: f32) {
+        self.gain_bits.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
+    }
+
+    fn install_new_track(&self, track: Arc<DecodedTrack>) {
+        if let Ok(mut guard) = self.loaded_track.lock() {
+            *guard = Some(track.clone());
+        }
+        if let Ok(mut tx_guard) = self.track_tx.lock() {
+            if let Some(ref mut prod) = *tx_guard {
+                let _ = prod.push(track);
+            }
+        }
+    }
+
+    fn take_track_tx(&self) -> Option<Producer<Arc<DecodedTrack>>> {
+        self.track_tx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn restore_track_tx(&self, prod: Producer<Arc<DecodedTrack>>) {
+        if let Ok(mut g) = self.track_tx.lock() {
+            *g = Some(prod);
+        }
+    }
+
+    fn request_seek_norm(&self, norm: f32) {
+        self.seek_norm_bits
+            .store(norm.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.seek_request_flag.store(true, Ordering::Release);
+    }
+
+    fn take_seek_request(&self) -> Option<f32> {
+        if self.seek_request_flag.swap(false, Ordering::AcqRel) {
+            Some(f32::from_bits(self.seek_norm_bits.load(Ordering::Relaxed)))
+        } else {
+            None
+        }
+    }
+
+    fn set_playback_time(&self, pos_sec: f32, dur_sec: f32) {
+        self.playback_pos_sec_bits
+            .store(pos_sec.max(0.0).to_bits(), Ordering::Relaxed);
+        self.track_duration_sec_bits
+            .store(dur_sec.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn playback_time(&self) -> (f32, f32) {
+        let pos = f32::from_bits(self.playback_pos_sec_bits.load(Ordering::Relaxed));
+        let dur = f32::from_bits(self.track_duration_sec_bits.load(Ordering::Relaxed));
+        (pos, dur)
+    }
+
+    fn set_status(&self, msg: impl Into<String>) {
+        if let Ok(mut guard) = self.input_status.lock() {
+            *guard = msg.into();
+        }
+    }
+
+    fn status(&self) -> String {
+        self.input_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_file_path(&self, path: String) {
+        if let Ok(mut guard) = self.file_path.lock() {
+            *guard = path;
+        }
+    }
+
+    fn file_path(&self) -> String {
+        self.file_path
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_file_status(&self, msg: impl Into<String>) {
+        if let Ok(mut guard) = self.file_status.lock() {
+            *guard = msg.into();
+        }
+    }
+
+    fn file_status(&self) -> String {
+        self.file_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn reset_held_peaks(&self) {
+        for i in 0..MAX_BANDS {
+            self.held_peaks[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+        self.reset_peaks_flag.store(true, Ordering::Release);
+    }
+
+    fn store_meters(&self, levels: &[f32], peaks: &[f32]) {
+        let count = levels.len().min(peaks.len()).min(MAX_BANDS);
+        let hold_enabled = self.hold_peaks.load(Ordering::Relaxed);
+        let reset_requested = self.reset_peaks_flag.swap(false, Ordering::AcqRel);
+
+        for i in 0..MAX_BANDS {
+            if i < count {
+                let lvl = levels[i];
+                let pk = if reset_requested { 0.0 } else { peaks[i] };
+                self.levels[i].store(lvl.to_bits(), Ordering::Relaxed);
+                self.peaks[i].store(pk.to_bits(), Ordering::Relaxed);
+
+                if reset_requested || !hold_enabled {
+                    self.held_peaks[i].store(pk.to_bits(), Ordering::Relaxed);
+                } else {
+                    let prev_held = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
+                    let next_held = prev_held.max(pk).max(lvl);
+                    self.held_peaks[i].store(next_held.to_bits(), Ordering::Relaxed);
+                }
+            } else {
+                self.levels[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
+                self.peaks[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
+                self.held_peaks[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn load_meters(&self, count: usize) -> (Vec<f32>, Vec<f32>) {
+        let n = count.min(MAX_BANDS);
+        let hold_enabled = self.hold_peaks.load(Ordering::Relaxed);
+        let mut levels = Vec::with_capacity(n);
+        let mut peaks = Vec::with_capacity(n);
+        for i in 0..n {
+            levels.push(f32::from_bits(self.levels[i].load(Ordering::Relaxed)));
+            let pk = if hold_enabled {
+                f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed))
+            } else {
+                f32::from_bits(self.peaks[i].load(Ordering::Relaxed))
+            };
+            peaks.push(pk);
+        }
+        (levels, peaks)
+    }
+}
+
+fn push_live_samples_lockfree(prod: &mut Producer<f32>, interleaved: &[f32], channels: usize) {
+    let ch = channels.max(1);
+    for frame in interleaved.chunks(ch) {
+        let mut sum = 0.0_f32;
+        let mut count = 0_usize;
+        for &s in frame {
+            if s.is_finite() {
+                sum += s;
+                count += 1;
+            }
+        }
+        let mono = if count > 0 { sum / count as f32 } else { 0.0 };
+        if prod.slots() > 0 {
+            let _ = prod.push(mono);
+        }
+    }
+}
+
+fn pop_live_block_lockfree(cons: &mut Consumer<f32>, out: &mut [f32]) -> usize {
+    let mut n = 0;
+    while n < out.len() {
+        if let Ok(s) = cons.pop() {
+            out[n] = s;
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+struct LiveInputStream {
+    _stream: cpal::Stream,
+    sample_rate: f32,
+}
+
+fn try_start_live_input(
+    state: Arc<SharedState>,
+    producer_slot: &mut Option<Producer<f32>>,
+) -> Option<LiveInputStream> {
+    let mut producer = producer_slot.take()?;
+    let host = cpal::default_host();
+    let desired_name = state.selected_input_device();
+
+    let device = if let Some(ref target) = desired_name {
+        host.input_devices()
+            .ok()
+            .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(target.as_str())))
+            .or_else(|| host.default_input_device())
+    } else {
+        host.default_input_device()
+    };
+
+    let Some(device) = device else {
+        state.set_status("No input device found");
+        *producer_slot = Some(producer);
+        return None;
+    };
+
+    let device_name = device
+        .name()
+        .unwrap_or_else(|_| String::from("Default Input"));
+
+    let Ok(supported) = device.default_input_config() else {
+        state.set_status(format!("Unsupported config on {device_name}"));
+        *producer_slot = Some(producer);
+        return None;
+    };
+
+    if supported.sample_format() != cpal::SampleFormat::F32 {
+        state.set_status(format!(
+            "Input format {:?} not F32 on {device_name}",
+            supported.sample_format()
+        ));
+        *producer_slot = Some(producer);
+        return None;
+    }
+
+    let config: cpal::StreamConfig = supported.into();
+    let channels = config.channels.max(1) as usize;
+    let sample_rate = config.sample_rate.0 as f32;
+    let err_state = state.clone();
+
+    let stream = match device.build_input_stream(
+        &config,
+        move |data: &[f32], _| {
+            push_live_samples_lockfree(&mut producer, data, channels);
+        },
+        move |err| {
+            err_state.set_status(format!("Input stream error: {err}"));
+        },
+        None,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            state.set_status(format!("Failed to build input stream: {err}"));
+            return None;
+        }
+    };
+
+    if let Err(err) = stream.play() {
+        state.set_status(format!("Failed to start input stream: {err}"));
+        return None;
+    }
+
+    state.set_status(format!("Live: {device_name} ({} Hz)", config.sample_rate.0));
+    Some(LiveInputStream {
+        _stream: stream,
+        sample_rate,
+    })
+}
+
+struct FilePlaybackRunner {
+    _stream: cpal::Stream,
+    sample_rate: f32,
+}
+
+fn try_start_file_playback_stream(
+    state: Arc<SharedState>,
+    initial_track: Arc<DecodedTrack>,
+    mut track_rx: Consumer<Arc<DecodedTrack>>,
+    mut file_producer: Producer<f32>,
+) -> Option<FilePlaybackRunner> {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        state.set_file_status("No audio output device available (analyzing offline)");
+        return None;
+    };
+
+    let device_name = device
+        .name()
+        .unwrap_or_else(|_| String::from("Default Output"));
+
+    let Ok(supported) = device.default_output_config() else {
+        state.set_file_status(format!("Unsupported output config on {device_name}"));
+        return None;
+    };
+
+    if supported.sample_format() != cpal::SampleFormat::F32 {
+        state.set_file_status(format!(
+            "Output format {:?} not F32 on {device_name}",
+            supported.sample_format()
+        ));
+        return None;
+    }
+
+    let config: cpal::StreamConfig = supported.into();
+    let channels = config.channels.max(1) as usize;
+    let out_sr = config.sample_rate.0 as f32;
+
+    let stream_state = state.clone();
+    let cb_state = stream_state.clone();
+    let mut current_track: Arc<DecodedTrack> = initial_track;
+    let mut pos: f64 = 0.0;
+
+    let stream = match device.build_output_stream(
+        &config,
+        move |data: &mut [f32], _| {
+            while let Ok(next_track) = track_rx.pop() {
+                current_track = next_track;
+                pos = 0.0;
+            }
+
+            let track = &current_track;
+            let len = track.samples.len();
+            let dur_sec = if track.sample_rate > 1.0 {
+                len as f32 / track.sample_rate
+            } else {
+                0.0
+            };
+
+            if cb_state.reload_file_flag.swap(false, Ordering::AcqRel) {
+                pos = 0.0;
+            }
+            if let Some(seek_norm) = cb_state.take_seek_request() {
+                pos = (seek_norm as f64) * (len.saturating_sub(1) as f64);
+            }
+
+            let paused = cb_state.file_paused.load(Ordering::Relaxed);
+            let should_loop = cb_state.file_loop.load(Ordering::Relaxed);
+            let gain = cb_state.gain();
+            let step = if out_sr > 1.0 {
+                (track.sample_rate / out_sr) as f64
+            } else {
+                1.0
+            };
+
+            if paused || track.samples.is_empty() {
+                let pos_sec = if track.sample_rate > 1.0 {
+                    (pos as f32) / track.sample_rate
+                } else {
+                    0.0
+                };
+                cb_state.set_playback_time(pos_sec, dur_sec);
+                data.fill(0.0);
+                return;
+            }
+
+            for frame in data.chunks_mut(channels) {
+                let idx = pos as usize;
+                let sample = if idx < len {
+                    let frac = (pos - idx as f64) as f32;
+                    let s0 = track.samples[idx];
+                    let s1 = track.samples[(idx + 1).min(len - 1)];
+                    (s0 + (s1 - s0) * frac) * gain
+                } else if should_loop {
+                    pos = 0.0;
+                    track.samples[0] * gain
+                } else {
+                    0.0
+                };
+
+                for ch_sample in frame.iter_mut() {
+                    *ch_sample = sample;
+                }
+
+                if file_producer.slots() > 0 {
+                    let _ = file_producer.push(sample);
+                }
+
+                pos += step;
+                if pos >= len as f64 {
+                    if should_loop {
+                        pos %= len as f64;
+                    } else {
+                        pos = len as f64;
+                    }
+                }
+            }
+
+            let pos_sec = if track.sample_rate > 1.0 {
+                (pos as f32) / track.sample_rate
+            } else {
+                0.0
+            };
+            cb_state.set_playback_time(pos_sec, dur_sec);
+        },
+        move |err| {
+            state.set_file_status(format!("Playback stream error: {err}"));
+        },
+        None,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            stream_state.set_file_status(format!("Failed to start output stream: {err}"));
+            return None;
+        }
+    };
+
+    if let Err(err) = stream.play() {
+        stream_state.set_file_status(format!("Failed to play output stream: {err}"));
+        return None;
+    }
+
+    stream_state.set_file_status(format!(
+        "Playing via {device_name} ({} Hz)",
+        config.sample_rate.0
+    ));
+
+    Some(FilePlaybackRunner {
+        _stream: stream,
+        sample_rate: out_sr,
+    })
+}
+
+struct StandaloneApp {
+    state: Arc<SharedState>,
+    scrub_drag_norm: Option<f32>,
+    input_devices: Vec<String>,
+}
+
+impl StandaloneApp {
+    fn refresh_input_devices(&mut self) {
+        self.input_devices = list_input_devices();
+    }
+
+    fn load_path_and_play(&self, raw_path: &str) {
+        let trimmed = raw_path.trim().trim_matches('\'').trim_matches('"').to_string();
+        if trimmed.is_empty() {
+            self.state
+                .set_file_status("Drop a .wav/.mp3 file or enter a file path first");
+            return;
+        }
+        self.state.set_file_path(trimmed.clone());
+        let path = PathBuf::from(&trimmed);
+        match load_audio_file_mono(&path) {
+            Ok(decoded) => {
+                let secs = decoded.samples.len() as f32 / decoded.sample_rate.max(1.0);
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("track")
+                    .to_string();
+                let sr = decoded.sample_rate as u32;
+                self.state.set_playback_time(0.0, secs);
+                self.state.install_new_track(Arc::new(decoded));
+                self.state.reload_file_flag.store(true, Ordering::Release);
+                self.state.file_paused.store(false, Ordering::Relaxed);
+                self.state.set_file_status(format!("Loaded {name} ({sr} Hz)"));
+                self.state.set_mode(SignalMode::AudioFile);
+            }
+            Err(err) => {
+                self.state.set_file_status(err);
+            }
+        }
+    }
+
+    fn trigger_load_file(&self) {
+        let raw_path = self.state.file_path();
+        self.load_path_and_play(&raw_path);
+    }
+
+    fn handle_dropped_files(&self, ctx: &egui::Context) {
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+
+        if let Some(first_path) = dropped_paths.into_iter().next() {
+            let path_str = first_path.to_string_lossy().to_string();
+            self.load_path_and_play(&path_str);
+        }
+    }
+
+    fn draw_db_label_with_shadow(
+        painter: &egui::Painter,
+        pos: egui::Pos2,
+        text: &str,
+        font_size: f32,
+        color: egui::Color32,
+    ) {
+        painter.text(
+            egui::pos2(pos.x + 1.0, pos.y + 1.0),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::monospace(font_size),
+            egui::Color32::BLACK,
+        );
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::monospace(font_size),
+            color,
+        );
+    }
+
+    fn draw_vertical_bars(
+        &self,
+        ui: &mut egui::Ui,
+        labels: &[&str],
+        levels: &[f32],
+        peaks: &[f32],
+        avail: egui::Vec2,
+    ) {
+        let n = levels.len().max(1);
+        let scale_axis_width = 46.0_f32;
+        let gap = 8.0_f32;
+        let top_margin = 16.0_f32;
+        let bottom_margin = 6.0_f32;
+        let label_row_height = 24.0_f32;
+        let grid_area_width = (avail.x - scale_axis_width - 10.0).max(60.0);
+        let total_gaps = gap * (n.saturating_sub(1)) as f32;
+        let col_width = ((grid_area_width - total_gaps) / n as f32).max(18.0);
+        let meter_height = (avail.y - top_margin - bottom_margin - label_row_height).max(64.0);
+
+        let db_ticks: [f32; 5] = [0.0, -12.0, -24.0, -36.0, -48.0];
+        let seg_count = 24_usize;
+        let seg_gap = 2.5_f32;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            let (scale_rect, _) = ui.allocate_exact_size(
+                egui::vec2(
+                    scale_axis_width,
+                    top_margin + meter_height + label_row_height + bottom_margin,
+                ),
+                egui::Sense::hover(),
+            );
+            let scale_painter = ui.painter();
+            let meter_top_y = scale_rect.min.y + top_margin;
+            let meter_bottom_y = meter_top_y + meter_height;
+
+            for &db in &db_ticks {
+                let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                let raw_y = meter_bottom_y - meter_height * norm;
+                let clamped_y = raw_y.clamp(meter_top_y + 6.0, meter_bottom_y - 6.0);
+                scale_painter.text(
+                    egui::pos2(scale_rect.right() - 5.0, clamped_y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{db:.0}"),
+                    egui::FontId::monospace(9.5),
+                    egui::Color32::from_rgb(160, 165, 175),
+                );
+            }
+
+            let columns_origin_x = scale_rect.right() + 4.0;
+            let hold_active = self.state.hold_peaks.load(Ordering::Relaxed);
+
+            for (i, &level) in levels.iter().enumerate() {
+                let x0 = columns_origin_x + i as f32 * (col_width + gap);
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(x0, meter_top_y),
+                    egui::vec2(col_width, meter_height),
+                );
+
+                if ui.interact(rect, ui.id().with(("vbar", i)), egui::Sense::click()).clicked() {
+                    self.state.reset_held_peaks();
+                }
+
+                let painter = ui.painter();
+                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 15, 19));
+
+                let norm_level =
+                    SpectrumAnalyzer::level_to_norm_db(level, -48.0, 0.0).clamp(0.0, 1.0);
+                let norm_peak =
+                    SpectrumAnalyzer::level_to_norm_db(peaks[i], -48.0, 0.0).clamp(0.0, 1.0);
+                let db_val = level_to_db_value(level);
+                let peak_db_val = level_to_db_value(peaks[i]);
+                let is_clip = db_val >= -2.0 || peak_db_val >= -1.0;
+
+                let total_seg_gaps = seg_gap * (seg_count.saturating_sub(1)) as f32;
+                let seg_h = ((meter_height - 4.0 - total_seg_gaps) / seg_count as f32).max(2.0);
+                let active_segs = ((norm_level * seg_count as f32).ceil() as usize).min(seg_count);
+
+                for s in 0..seg_count {
+                    let seg_bottom = rect.max.y - 2.0 - s as f32 * (seg_h + seg_gap);
+                    let seg_top = (seg_bottom - seg_h).max(rect.min.y + 2.0);
+                    if seg_bottom <= rect.min.y + 2.0 {
+                        break;
+                    }
+                    let seg_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x + 2.0, seg_top),
+                        egui::pos2(rect.max.x - 2.0, seg_bottom),
+                    );
+
+                    if norm_level > 0.0 && s < active_segs {
+                        let frac = (s as f32 + 0.5) / seg_count as f32;
+                        painter.rect_filled(seg_rect, 1.5, segment_color(frac, is_clip));
+                    } else {
+                        painter.rect_filled(
+                            seg_rect,
+                            1.5,
+                            egui::Color32::from_rgb(34, 24, 26),
+                        );
+                    }
+                }
+
+                let peak_y = if norm_peak > 0.005 {
+                    let py = rect.max.y - 2.0 - norm_peak * (meter_height - 4.0);
+                    let peak_top = (py - 3.5).max(rect.min.y + 1.0);
+                    let peak_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x + 1.5, peak_top),
+                        egui::pos2(rect.max.x - 1.5, py.max(peak_top + 2.0)),
+                    );
+                    let peak_color = if peak_db_val >= -2.0 {
+                        egui::Color32::from_rgb(255, 90, 60)
+                    } else if hold_active {
+                        egui::Color32::from_rgb(100, 220, 255)
+                    } else {
+                        egui::Color32::from_rgb(255, 225, 70)
+                    };
+                    painter.rect_filled(peak_rect, 1.0, peak_color);
+                    Some(peak_top)
+                } else {
+                    None
+                };
+
+                for &db in &db_ticks {
+                    let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                    let y = rect.max.y - 2.0 - norm * (meter_height - 4.0);
+                    let line_color = if db >= -2.0 {
+                        egui::Color32::from_rgba_unmultiplied(255, 80, 60, 110)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(220, 225, 235, 42)
+                    };
+                    painter.line_segment(
+                        [egui::pos2(rect.min.x + 1.0, y), egui::pos2(rect.max.x - 1.0, y)],
+                        egui::Stroke::new(1.0_f32, line_color),
+                    );
+                }
+
+                let border_color = if is_clip {
+                    egui::Color32::from_rgb(255, 90, 65)
+                } else {
+                    egui::Color32::from_rgb(80, 84, 92)
+                };
+                painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, border_color));
+
+                let shown_val = if hold_active { peaks[i] } else { level };
+                let db_text = level_to_db_string(shown_val);
+                let font_size = if col_width >= 76.0 {
+                    11.5
+                } else if col_width >= 48.0 {
+                    10.0
+                } else {
+                    8.5
+                };
+                let bottom_pinned_y = rect.max.y - 12.0;
+                let active_top_y = rect.max.y
+                    - 2.0
+                    - norm_level.max(norm_peak) * (meter_height - 4.0)
+                    - 10.0;
+                let mut target_y = if norm_level <= 0.08 && norm_peak <= 0.08 {
+                    bottom_pinned_y
+                } else {
+                    active_top_y.min(bottom_pinned_y)
+                };
+                if let Some(ptop) = peak_y {
+                    let above_peak_y = ptop - font_size * 0.75 - 2.0;
+                    if above_peak_y >= rect.min.y + 11.0 {
+                        target_y = target_y.min(above_peak_y);
+                    }
+                }
+                let clamped_y = target_y.clamp(rect.min.y + 11.0, bottom_pinned_y);
+                let text_color = if is_clip {
+                    egui::Color32::from_rgb(255, 235, 130)
+                } else if hold_active {
+                    egui::Color32::from_rgb(165, 235, 255)
+                } else {
+                    egui::Color32::WHITE
+                };
+                Self::draw_db_label_with_shadow(
+                    painter,
+                    egui::pos2(rect.center().x, clamped_y),
+                    &db_text,
+                    font_size,
+                    text_color,
+                );
+
+                painter.text(
+                    egui::pos2(rect.center().x, rect.max.y + label_row_height * 0.5),
+                    egui::Align2::CENTER_CENTER,
+                    labels[i],
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_rgb(205, 208, 214),
+                );
+            }
+        });
+    }
+
+    fn draw_horizontal_bars(
+        &self,
+        ui: &mut egui::Ui,
+        labels: &[&str],
+        levels: &[f32],
+        peaks: &[f32],
+        avail: egui::Vec2,
+    ) {
+        let n = levels.len().max(1);
+        let band_label_width = 72.0_f32;
+        let db_readout_width = 82.0_f32;
+        let right_pad = 18.0_f32;
+        let row_gap = 8.0_f32;
+        let scale_header_height = 24.0_f32;
+        let bottom_pad = 6.0_f32;
+
+        let total_gaps = row_gap * (n.saturating_sub(1)) as f32;
+        let row_height =
+            ((avail.y - scale_header_height - bottom_pad - total_gaps) / n as f32).max(20.0);
+        let bar_area_width =
+            (avail.x - band_label_width - db_readout_width - right_pad - 12.0).max(80.0);
+
+        let db_ticks: [f32; 5] = [-48.0, -36.0, -24.0, -12.0, 0.0];
+        let seg_count = 32_usize;
+        let seg_gap = 2.5_f32;
+
+        let origin = ui.cursor().min;
+        let hold_active = self.state.hold_peaks.load(Ordering::Relaxed);
+
+        let bars_x0 = origin.x + band_label_width + 6.0;
+        let bars_x1 = bars_x0 + bar_area_width;
+        let readout_center_x = bars_x1 + 6.0 + db_readout_width * 0.5;
+
+        {
+            let painter = ui.painter();
+            for &db in &db_ticks {
+                let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                let raw_x = bars_x0 + 2.0 + norm * (bar_area_width - 4.0);
+                let clamped_x = raw_x.clamp(bars_x0 + 18.0, bars_x1 - 28.0);
+                painter.text(
+                    egui::pos2(clamped_x, origin.y + scale_header_height * 0.5),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{db:.0}"),
+                    egui::FontId::monospace(9.5),
+                    egui::Color32::from_rgb(160, 165, 175),
+                );
+            }
+        }
+
+        let rows_y0 = origin.y + scale_header_height + 2.0;
+
+        for (i, &level) in levels.iter().enumerate() {
+            let y0 = rows_y0 + i as f32 * (row_height + row_gap);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(bars_x0, y0),
+                egui::vec2(bar_area_width, row_height),
+            );
+
+            if ui.interact(rect, ui.id().with(("hbar", i)), egui::Sense::click()).clicked() {
+                self.state.reset_held_peaks();
+            }
+
+            let painter = ui.painter();
+            painter.text(
+                egui::pos2(origin.x + band_label_width - 4.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                labels[i],
+                egui::FontId::proportional(11.5),
+                egui::Color32::from_rgb(205, 208, 214),
+            );
+
+            painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 15, 19));
+
+            let norm_level =
+                SpectrumAnalyzer::level_to_norm_db(level, -48.0, 0.0).clamp(0.0, 1.0);
+            let norm_peak =
+                SpectrumAnalyzer::level_to_norm_db(peaks[i], -48.0, 0.0).clamp(0.0, 1.0);
+            let db_val = level_to_db_value(level);
+            let peak_db_val = level_to_db_value(peaks[i]);
+            let is_clip = db_val >= -2.0 || peak_db_val >= -1.0;
+
+            let total_seg_gaps = seg_gap * (seg_count.saturating_sub(1)) as f32;
+            let seg_w = ((bar_area_width - 4.0 - total_seg_gaps) / seg_count as f32).max(2.0);
+            let active_segs = ((norm_level * seg_count as f32).ceil() as usize).min(seg_count);
+
+            for s in 0..seg_count {
+                let seg_left = rect.min.x + 2.0 + s as f32 * (seg_w + seg_gap);
+                let seg_right = (seg_left + seg_w).min(rect.max.x - 2.0);
+                if seg_left >= rect.max.x - 2.0 {
+                    break;
+                }
+                let seg_rect = egui::Rect::from_min_max(
+                    egui::pos2(seg_left, rect.min.y + 2.0),
+                    egui::pos2(seg_right, rect.max.y - 2.0),
+                );
+                if norm_level > 0.0 && s < active_segs {
+                    let frac = (s as f32 + 0.5) / seg_count as f32;
+                    painter.rect_filled(seg_rect, 1.5, segment_color(frac, is_clip));
+                } else {
+                    painter.rect_filled(
+                        seg_rect,
+                        1.5,
+                        egui::Color32::from_rgb(34, 24, 26),
+                    );
+                }
+            }
+
+            if norm_peak > 0.005 {
+                let peak_x = rect.min.x + 2.0 + norm_peak * (bar_area_width - 4.0);
+                let peak_left = (peak_x - 3.5).max(rect.min.x + 1.0);
+                let peak_rect = egui::Rect::from_min_max(
+                    egui::pos2(peak_left, rect.min.y + 1.5),
+                    egui::pos2(peak_x.max(peak_left + 2.0), rect.max.y - 1.5),
+                );
+                let peak_color = if peak_db_val >= -2.0 {
+                    egui::Color32::from_rgb(255, 90, 60)
+                } else if hold_active {
+                    egui::Color32::from_rgb(100, 220, 255)
+                } else {
+                    egui::Color32::from_rgb(255, 225, 70)
+                };
+                painter.rect_filled(peak_rect, 1.0, peak_color);
+            }
+
+            for &db in &db_ticks {
+                let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                let x = rect.min.x + 2.0 + norm * (bar_area_width - 4.0);
+                let line_color = if db >= -2.0 {
+                    egui::Color32::from_rgba_unmultiplied(255, 80, 60, 110)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(220, 225, 235, 42)
+                };
+                painter.line_segment(
+                    [egui::pos2(x, rect.min.y + 1.0), egui::pos2(x, rect.max.y - 1.0)],
+                    egui::Stroke::new(1.0_f32, line_color),
+                );
+            }
+
+            let border_color = if is_clip {
+                egui::Color32::from_rgb(255, 90, 65)
+            } else {
+                egui::Color32::from_rgb(80, 84, 92)
+            };
+            painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, border_color));
+
+            let shown_val = if hold_active { peaks[i] } else { level };
+            let db_text = level_to_db_string(shown_val);
+            let left_pinned_x = rect.min.x + 28.0;
+            let active_tip_x =
+                rect.min.x + 2.0 + norm_level.max(norm_peak) * (bar_area_width - 4.0) - 26.0;
+            let target_x = if norm_level <= 0.08 && norm_peak <= 0.08 {
+                left_pinned_x
+            } else {
+                active_tip_x.max(left_pinned_x)
+            };
+            let clamped_x = target_x.clamp(left_pinned_x, (rect.max.x - 28.0).max(left_pinned_x));
+            let text_color = if is_clip {
+                egui::Color32::from_rgb(255, 235, 130)
+            } else if hold_active {
+                egui::Color32::from_rgb(165, 235, 255)
+            } else {
+                egui::Color32::WHITE
+            };
+            Self::draw_db_label_with_shadow(
+                painter,
+                egui::pos2(clamped_x, rect.center().y),
+                &db_text,
+                10.0,
+                text_color,
+            );
+
+            painter.text(
+                egui::pos2(readout_center_x, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                &db_text,
+                egui::FontId::monospace(10.5),
+                text_color,
+            );
+        }
+
+        let total_height = scale_header_height + 2.0 + n as f32 * row_height + total_gaps + bottom_pad;
+        let _ = ui.allocate_exact_size(
+            egui::vec2(avail.x, total_height.max(64.0)),
+            egui::Sense::hover(),
+        );
+    }
+}
+
+impl eframe::App for StandaloneApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(16));
+        self.handle_dropped_files(ctx);
+
+        let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+            ui.heading("KITT Mastering Visualizer (Standalone)");
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new("Source:").strong());
+                let current_mode = self.state.mode();
+                for mode in [
+                    SignalMode::Off,
+                    SignalMode::Hz60,
+                    SignalMode::Hz250,
+                    SignalMode::Hz1000,
+                    SignalMode::Hz4000,
+                    SignalMode::Noise,
+                    SignalMode::LiveInput,
+                    SignalMode::AudioFile,
+                ] {
+                    if ui
+                        .selectable_label(current_mode == mode, mode.label())
+                        .clicked()
+                    {
+                        if mode == SignalMode::LiveInput {
+                            self.refresh_input_devices();
+                        }
+                        self.state.set_mode(mode);
+                    }
+                }
+
+                if current_mode == SignalMode::LiveInput {
+                    ui.add_space(4.0);
+                    let selected_label = self
+                        .state
+                        .selected_input_device()
+                        .unwrap_or_else(|| String::from("System Default"));
+                    egui::ComboBox::from_id_salt("live_input_device_combo")
+                        .selected_text(&selected_label)
+                        .width(165.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.state.selected_input_device().is_none(),
+                                    "System Default",
+                                )
+                                .clicked()
+                            {
+                                self.state.set_selected_input_device(None);
+                            }
+                            for dev_name in &self.input_devices {
+                                let is_sel =
+                                    self.state.selected_input_device().as_deref()
+                                        == Some(dev_name.as_str());
+                                if ui.selectable_label(is_sel, dev_name).clicked() {
+                                    self.state
+                                        .set_selected_input_device(Some(dev_name.clone()));
+                                }
+                            }
+                        });
+                    if ui.small_button("Refresh").clicked() {
+                        self.refresh_input_devices();
+                    }
+                }
+            });
+
+            if self.state.mode() == SignalMode::AudioFile {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label("Audio Path:");
+                    let mut path_buf = self.state.file_path();
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut path_buf)
+                            .desired_width(240.0)
+                            .hint_text("Drop .wav/.mp3 or enter path"),
+                    );
+                    if response.changed() {
+                        self.state.set_file_path(path_buf);
+                    }
+                    if ui.button("Load & Play").clicked()
+                        || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        self.trigger_load_file();
+                    }
+                    let paused = self.state.file_paused.load(Ordering::Relaxed);
+                    if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                        self.state.file_paused.store(!paused, Ordering::Relaxed);
+                    }
+                    if ui.button("Restart").clicked() {
+                        self.state.reload_file_flag.store(true, Ordering::Release);
+                        self.state.file_paused.store(false, Ordering::Relaxed);
+                    }
+                    let mut looping = self.state.file_loop.load(Ordering::Relaxed);
+                    if ui.checkbox(&mut looping, "Loop").changed() {
+                        self.state.file_loop.store(looping, Ordering::Relaxed);
+                    }
+                });
+
+                let (pos_sec, dur_sec) = self.state.playback_time();
+                let live_norm = if dur_sec > 0.01 {
+                    (pos_sec / dur_sec).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut scrub_norm = self.scrub_drag_norm.unwrap_or(live_norm);
+                let display_pos_sec = if let Some(drag_n) = self.scrub_drag_norm {
+                    drag_n * dur_sec
+                } else {
+                    pos_sec
+                };
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(88.0, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let label_color = if self.scrub_drag_norm.is_some() {
+                                egui::Color32::from_rgb(120, 215, 255)
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} / {}",
+                                    format_mm_ss(display_pos_sec),
+                                    format_mm_ss(dur_sec)
+                                ))
+                                .monospace()
+                                .small()
+                                .color(label_color),
+                            );
+                        },
+                    );
+                    let slider = ui.add_enabled(
+                        dur_sec > 0.01,
+                        egui::Slider::new(&mut scrub_norm, 0.0..=1.0)
+                            .show_value(false)
+                            .clamping(egui::SliderClamping::Always)
+                            .custom_formatter(|_, _| String::new()),
+                    );
+                    if slider.dragged() {
+                        self.scrub_drag_norm = Some(scrub_norm);
+                    } else if slider.drag_stopped() {
+                        self.state.request_seek_norm(scrub_norm);
+                        self.scrub_drag_norm = None;
+                    } else if slider.changed() {
+                        self.state.request_seek_norm(scrub_norm);
+                        self.scrub_drag_norm = None;
+                    }
+                });
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                ui.label(egui::RichText::new("Bands:").strong());
+                let current_bands = self.state.band_count();
+                for (count, label) in [
+                    (BandCount::Five, "5"),
+                    (BandCount::Eight, "8"),
+                    (BandCount::Twelve, "12"),
+                ] {
+                    if ui
+                        .selectable_label(current_bands == count, label)
+                        .clicked()
+                    {
+                        self.state.set_band_count(count);
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.label(egui::RichText::new("Orientation:").strong());
+                let current_orientation = self.state.orientation();
+                for orient in [MeterOrientation::Vertical, MeterOrientation::Horizontal] {
+                    if ui
+                        .selectable_label(current_orientation == orient, orient.label())
+                        .clicked()
+                    {
+                        self.state.set_orientation(orient);
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let mut hold_peaks = self.state.hold_peaks.load(Ordering::Relaxed);
+                if ui.checkbox(&mut hold_peaks, "Hold Peaks").changed() {
+                    self.state.hold_peaks.store(hold_peaks, Ordering::Relaxed);
+                }
+                if ui.button("Reset Peaks").clicked() {
+                    self.state.reset_held_peaks();
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let mut gain = self.state.gain();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut gain, 0.0..=2.0)
+                            .text("Amplitude")
+                            .clamping(egui::SliderClamping::Always),
+                    )
+                    .changed()
+                {
+                    self.state.set_gain(gain);
+                }
+            });
+
+            let status_text = match self.state.mode() {
+                SignalMode::LiveInput => self.state.status(),
+                SignalMode::AudioFile => self.state.file_status(),
+                mode => format!(
+                    "Mode: {} | Drop a .wav or .mp3 file anywhere to load (click any meter to reset peaks)",
+                    mode.label()
+                ),
+            };
+            ui.add_space(2.0);
+            ui.add_sized(
+                [ui.available_width(), 24.0],
+                egui::Label::new(
+                    egui::RichText::new(status_text)
+                        .small()
+                        .color(egui::Color32::from_rgb(165, 170, 180)),
+                )
+                .truncate(),
+            );
+
+            ui.separator();
+
+            let band_count = self.state.band_count();
+            let labels: &[&str] = match band_count {
+                BandCount::Five => &["Bass", "Low-Mid", "Mid", "High-Mid", "High"],
+                BandCount::Eight => &[
+                    "Sub", "Bass", "Low-Mid", "Low", "Mid", "High-Mid", "Pres", "Air",
+                ],
+                BandCount::Twelve => &[
+                    "30", "60", "120", "250", "500", "1k", "2k", "4k", "6k", "8k", "12k", "16k",
+                ],
+            };
+            let (levels, peaks) = self.state.load_meters(band_count.len());
+            let avail = ui.available_size();
+
+            match self.state.orientation() {
+                MeterOrientation::Vertical => {
+                    self.draw_vertical_bars(ui, labels, &levels, &peaks, avail);
+                }
+                MeterOrientation::Horizontal => {
+                    self.draw_horizontal_bars(ui, labels, &levels, &peaks, avail);
+                }
+            }
+
+            if is_hovering_files {
+                let overlay_rect = ui.max_rect();
+                let painter = ui.painter();
+                painter.rect_filled(
+                    overlay_rect,
+                    4.0,
+                    egui::Color32::from_rgba_unmultiplied(15, 22, 32, 195),
+                );
+                painter.rect_stroke(
+                    overlay_rect.shrink(6.0),
+                    4.0,
+                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 185, 255)),
+                );
+                painter.text(
+                    overlay_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop .wav or .mp3 file to load & play",
+                    egui::FontId::proportional(18.0),
+                    egui::Color32::WHITE,
+                );
+            }
+        });
+    }
+}
+
+impl Drop for StandaloneApp {
+    fn drop(&mut self) {
+        self.state.running.store(false, Ordering::Relaxed);
+    }
+}
+
+fn main() -> eframe::Result {
+    let default_sr = 44100.0_f32;
+    let block_size = 512_usize;
+    let (track_tx, track_rx) = RingBuffer::<Arc<DecodedTrack>>::new(8);
+    let state = Arc::new(SharedState::new(track_tx));
+    let dsp_state = state.clone();
+    let (live_prod, mut live_cons) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
+    let mut live_prod_slot = Some(live_prod);
+    let (file_prod, mut file_cons) = RingBuffer::<f32>::new(FILE_RING_CAPACITY);
+    let mut file_prod_slot = Some(file_prod);
+    let mut track_rx_slot = Some(track_rx);
+    let initial_devices = list_input_devices();
+
+    let dsp_thread = thread::spawn(move || {
+        let mut active_bands = dsp_state.band_count();
+        let mut active_sr = default_sr;
+        let mut analyzer = SpectrumAnalyzer::with_band_count(active_sr, active_bands);
+        let mut live_stream: Option<LiveInputStream> = None;
+        let mut file_runner: Option<FilePlaybackRunner> = None;
+        let mut offline_file_pos: usize = 0;
+        let mut last_offline_path: Option<PathBuf> = None;
+        let mut block = vec![0.0_f32; block_size];
+        let mut phase = 0.0_f32;
+        let mut rng_state = 0x1234_5678_u32;
+
+        while dsp_state.running.load(Ordering::Relaxed) {
+            let mode = dsp_state.mode();
+            let desired_bands = dsp_state.band_count();
+            let gain = dsp_state.gain();
+
+            if desired_bands != active_bands {
+                active_bands = desired_bands;
+                analyzer.set_band_count(active_sr, active_bands);
+            }
+
+            match mode {
+                SignalMode::LiveInput => {
+                    if file_runner.is_some() {
+                        file_runner = None;
+                    }
+                    if dsp_state.restart_live_input_flag.swap(false, Ordering::AcqRel) {
+                        live_stream = None;
+                        while live_cons.pop().is_ok() {}
+                    }
+                    if live_stream.is_none() {
+                        live_stream =
+                            try_start_live_input(dsp_state.clone(), &mut live_prod_slot);
+                        if let Some(ref ls) = live_stream {
+                            if (ls.sample_rate - active_sr).abs() > 1.0 {
+                                active_sr = ls.sample_rate;
+                                analyzer.set_band_count(active_sr, active_bands);
+                            }
+                        }
+                    }
+
+                    let popped = pop_live_block_lockfree(&mut live_cons, &mut block);
+                    if popped > 0 {
+                        for s in &mut block[..popped] {
+                            *s *= gain;
+                        }
+                        analyzer.process_block(&block[..popped]);
+                    } else {
+                        block.fill(0.0);
+                        analyzer.process_block(&block);
+                    }
+                }
+                SignalMode::AudioFile => {
+                    if live_stream.is_some() {
+                        live_stream = None;
+                    }
+
+                    let loaded_arc = dsp_state
+                        .loaded_track
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+
+                    if let Some(track_arc) = loaded_arc {
+                        let track_sr = track_arc.sample_rate;
+                        if file_runner.is_none() {
+                            if let (Some(prod), Some(rx)) =
+                                (file_prod_slot.take(), track_rx_slot.take())
+                            {
+                                let mut rx = rx;
+                                while rx.pop().is_ok() {}
+                                file_runner = try_start_file_playback_stream(
+                                    dsp_state.clone(),
+                                    track_arc.clone(),
+                                    rx,
+                                    prod,
+                                );
+                            }
+                        }
+
+                        if let Some(ref fr) = file_runner {
+                            if (fr.sample_rate - active_sr).abs() > 1.0 {
+                                active_sr = fr.sample_rate;
+                                analyzer.set_band_count(active_sr, active_bands);
+                            }
+                            let popped = pop_live_block_lockfree(&mut file_cons, &mut block);
+                            if popped > 0 {
+                                analyzer.process_block(&block[..popped]);
+                            } else {
+                                block.fill(0.0);
+                                analyzer.process_block(&block);
+                            }
+                        } else {
+                            if (track_sr - active_sr).abs() > 1.0 {
+                                active_sr = track_sr;
+                                analyzer.set_band_count(active_sr, active_bands);
+                            }
+                            if last_offline_path.as_ref() != Some(&track_arc.path) {
+                                last_offline_path = Some(track_arc.path.clone());
+                                offline_file_pos = 0;
+                            }
+                            if dsp_state.reload_file_flag.swap(false, Ordering::AcqRel) {
+                                offline_file_pos = 0;
+                            }
+                            let paused = dsp_state.file_paused.load(Ordering::Relaxed);
+                            let should_loop = dsp_state.file_loop.load(Ordering::Relaxed);
+                            if paused {
+                                block.fill(0.0);
+                            } else {
+                                let len = track_arc.samples.len();
+                                for sample in &mut block {
+                                    if offline_file_pos < len {
+                                        *sample = track_arc.samples[offline_file_pos] * gain;
+                                        offline_file_pos += 1;
+                                    } else if should_loop && len > 0 {
+                                        offline_file_pos = 0;
+                                        *sample = track_arc.samples[offline_file_pos] * gain;
+                                        offline_file_pos += 1;
+                                    } else {
+                                        *sample = 0.0;
+                                    }
+                                }
+                            }
+                            analyzer.process_block(&block);
+                        }
+                    } else {
+                        block.fill(0.0);
+                        analyzer.process_block(&block);
+                    }
+                }
+                _ => {
+                    if live_stream.is_some() {
+                        live_stream = None;
+                    }
+                    if file_runner.is_some() {
+                        file_runner = None;
+                    }
+                    if (active_sr - default_sr).abs() > 1.0 {
+                        active_sr = default_sr;
+                        analyzer.set_band_count(active_sr, active_bands);
+                    }
+
+                    for sample in &mut block {
+                        let raw = match mode {
+                            SignalMode::Off | SignalMode::LiveInput | SignalMode::AudioFile => 0.0,
+                            SignalMode::Noise => {
+                                rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                                let norm = ((rng_state >> 8) as f32) / (16_777_216.0_f32);
+                                norm * 2.0 - 1.0
+                            }
+                            _ => {
+                                if let Some(freq) = mode.freq_hz() {
+                                    let val = phase.sin();
+                                    phase += 2.0 * PI * freq / active_sr;
+                                    if phase >= 2.0 * PI {
+                                        phase -= 2.0 * PI;
+                                    }
+                                    val
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
+                        *sample = raw * gain;
+                    }
+
+                    analyzer.process_block(&block);
+                }
+            }
+
+            dsp_state.store_meters(&analyzer.levels, &analyzer.peaks);
+            thread::sleep(Duration::from_millis(12));
+        }
+
+        if let Some(prod) = dsp_state.take_track_tx() {
+            dsp_state.restore_track_tx(prod);
+        }
+    });
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 400.0]),
+        ..Default::default()
+    };
+
+    let result = eframe::run_native(
+        "KITT Visualizer Standalone",
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(StandaloneApp {
+                state,
+                scrub_drag_norm: None,
+                input_devices: initial_devices,
+            }))
+        }),
+    );
+
+    let _ = dsp_thread.join();
+    result
+}
