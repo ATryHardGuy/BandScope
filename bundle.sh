@@ -25,8 +25,11 @@ chmod +x "$BUNDLE_DIR/Contents/MacOS/$BIN_NAME"
 
 if [ -f "$PLIST_SRC" ]; then
     cp "$PLIST_SRC" "$BUNDLE_DIR/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $BIN_NAME" "$BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true
-    /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true
+    PLIST="$BUNDLE_DIR/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $BIN_NAME" "$PLIST" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string $BIN_NAME" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$PLIST" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleName string $APP_NAME" "$PLIST"
 fi
 
 printf "APPL????" > "$BUNDLE_DIR/Contents/PkgInfo"
