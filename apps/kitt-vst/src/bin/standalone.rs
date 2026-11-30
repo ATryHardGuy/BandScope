@@ -14,6 +14,7 @@ use std::time::Duration;
 const MAX_BANDS: usize = 12;
 const LIVE_RING_CAPACITY: usize = 16384;
 const FILE_RING_CAPACITY: usize = 65536;
+const MAX_DB_CEILING: f32 = 0.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SignalMode {
@@ -87,6 +88,72 @@ impl MeterOrientation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DbFloor {
+    Minus48 = 0,
+    Minus60 = 1,
+}
+
+impl DbFloor {
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Minus60,
+            _ => Self::Minus48,
+        }
+    }
+
+    fn min_db(self) -> f32 {
+        match self {
+            Self::Minus48 => -48.0,
+            Self::Minus60 => -60.0,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Minus48 => "-48 dB",
+            Self::Minus60 => "-60 dB",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WeightingMode {
+    Flat = 0,
+    TiltPlus3Db = 1,
+}
+
+impl WeightingMode {
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::TiltPlus3Db,
+            _ => Self::Flat,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::TiltPlus3Db => "+3dB/oct Tilt",
+        }
+    }
+
+    fn band_gain_linear(self, band_idx: usize, band_count: usize) -> f32 {
+        match self {
+            Self::Flat => 1.0,
+            Self::TiltPlus3Db => {
+                if band_count <= 1 {
+                    return 1.0;
+                }
+                let norm = band_idx as f32 / (band_count - 1) as f32;
+                // Gentle slope from -3 dB at lowest band to +3 dB at highest band
+                let db_offset = -3.0 + norm * 6.0;
+                10.0_f32.powf(db_offset / 20.0)
+            }
+        }
+    }
+}
+
 fn band_count_from_index(idx: usize) -> BandCount {
     match idx {
         5 => BandCount::Five,
@@ -95,16 +162,19 @@ fn band_count_from_index(idx: usize) -> BandCount {
     }
 }
 
-fn level_to_db_value(level: f32) -> f32 {
-    if !level.is_finite() || level <= 1e-6 {
-        -48.0
+fn level_to_db_value(level: f32, min_db: f32) -> f32 {
+    let floor_linear = 10.0_f32.powf(min_db / 20.0).max(1e-7);
+    if !level.is_finite() || level <= floor_linear {
+        min_db
     } else {
-        (20.0 * level.log10()).clamp(-48.0, 0.0)
+        (20.0 * level.log10()).clamp(min_db, MAX_DB_CEILING)
     }
 }
 
-fn level_to_db_string(level: f32) -> String {
-    format!("{:.0} dB", level_to_db_value(level))
+fn level_to_db_string(level: f32, min_db: f32) -> String {
+    let val = level_to_db_value(level, min_db);
+    let clean = if val.abs() < 0.05 { 0.0 } else { val };
+    format!("{clean:.0} dB")
 }
 
 fn format_mm_ss(seconds: f32) -> String {
@@ -118,11 +188,6 @@ fn format_mm_ss(seconds: f32) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
-/// Maps normalized meter height (`0.0..=1.0`, corresponding to `-48..0 dB`) to color:
-/// - `< 0.50` (`< -24 dB`): deep crimson
-/// - `0.50..0.81` (`-24..-9 dB`): vivid red
-/// - `0.81..0.94` (`-9..-3 dB`): warm amber
-/// - `>= 0.94` (`>= -3 dB`) or clip zone: bright alert red/orange
 fn segment_color(frac: f32, is_clip_zone: bool) -> egui::Color32 {
     if is_clip_zone || frac >= 0.94 {
         egui::Color32::from_rgb(255, 75, 50)
@@ -142,8 +207,6 @@ struct DecodedTrack {
     samples: Vec<f32>,
 }
 
-/// Lightweight WAV decoder supporting PCM (8/16/24/32-bit int) and IEEE Float (32-bit),
-/// downmixed to mono `f32` samples.
 fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
     let mut reader = BufReader::new(file);
@@ -323,7 +386,6 @@ fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
     })
 }
 
-/// MP3 decoder using pure-Rust `nanomp3::Reader::<_, f32>`, downmixed to mono `f32`.
 fn decode_mp3_mono(path: &Path) -> Result<DecodedTrack, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open MP3 file: {e}"))?;
     let mut reader = nanomp3::Reader::<_, f32>::new(BufReader::new(file))
@@ -413,7 +475,15 @@ struct SharedState {
     mode: AtomicUsize,
     band_count: AtomicUsize,
     orientation: AtomicUsize,
+    db_floor: AtomicUsize,
+    weighting: AtomicUsize,
+    compact_ui: AtomicBool,
+    auto_gain: AtomicBool,
+    auto_gain_trim_bits: AtomicU32,
     gain_bits: AtomicU32,
+    attack_ms_bits: AtomicU32,
+    release_ms_bits: AtomicU32,
+    peak_decay_db_per_sec_bits: AtomicU32,
     levels: [AtomicU32; MAX_BANDS],
     peaks: [AtomicU32; MAX_BANDS],
     held_peaks: [AtomicU32; MAX_BANDS],
@@ -442,7 +512,15 @@ impl SharedState {
             mode: AtomicUsize::new(SignalMode::Hz250 as usize),
             band_count: AtomicUsize::new(BandCount::Eight as usize),
             orientation: AtomicUsize::new(MeterOrientation::Vertical as usize),
+            db_floor: AtomicUsize::new(DbFloor::Minus48 as usize),
+            weighting: AtomicUsize::new(WeightingMode::Flat as usize),
+            compact_ui: AtomicBool::new(false),
+            auto_gain: AtomicBool::new(false),
+            auto_gain_trim_bits: AtomicU32::new(1.0_f32.to_bits()),
             gain_bits: AtomicU32::new(0.5_f32.to_bits()),
+            attack_ms_bits: AtomicU32::new(15.0_f32.to_bits()),
+            release_ms_bits: AtomicU32::new(180.0_f32.to_bits()),
+            peak_decay_db_per_sec_bits: AtomicU32::new(12.0_f32.to_bits()),
             levels: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             peaks: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             held_peaks: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
@@ -507,12 +585,64 @@ impl SharedState {
         MeterOrientation::from_index(self.orientation.load(Ordering::Relaxed))
     }
 
+    fn set_db_floor(&self, floor: DbFloor) {
+        self.db_floor.store(floor as usize, Ordering::Relaxed);
+    }
+
+    fn db_floor(&self) -> DbFloor {
+        DbFloor::from_index(self.db_floor.load(Ordering::Relaxed))
+    }
+
+    fn set_weighting(&self, weighting: WeightingMode) {
+        self.weighting.store(weighting as usize, Ordering::Relaxed);
+    }
+
+    fn weighting(&self) -> WeightingMode {
+        WeightingMode::from_index(self.weighting.load(Ordering::Relaxed))
+    }
+
     fn set_gain(&self, gain: f32) {
         self.gain_bits.store(gain.to_bits(), Ordering::Relaxed);
     }
 
     fn gain(&self) -> f32 {
         f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
+    }
+
+    fn set_auto_gain_trim(&self, trim: f32) {
+        self.auto_gain_trim_bits
+            .store(trim.clamp(0.1, 8.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn auto_gain_trim(&self) -> f32 {
+        f32::from_bits(self.auto_gain_trim_bits.load(Ordering::Relaxed))
+    }
+
+    fn set_attack_ms(&self, ms: f32) {
+        self.attack_ms_bits
+            .store(ms.clamp(1.0, 200.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn attack_ms(&self) -> f32 {
+        f32::from_bits(self.attack_ms_bits.load(Ordering::Relaxed))
+    }
+
+    fn set_release_ms(&self, ms: f32) {
+        self.release_ms_bits
+            .store(ms.clamp(20.0, 1000.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn release_ms(&self) -> f32 {
+        f32::from_bits(self.release_ms_bits.load(Ordering::Relaxed))
+    }
+
+    fn set_peak_decay_db_per_sec(&self, rate: f32) {
+        self.peak_decay_db_per_sec_bits
+            .store(rate.clamp(1.0, 60.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn peak_decay_db_per_sec(&self) -> f32 {
+        f32::from_bits(self.peak_decay_db_per_sec_bits.load(Ordering::Relaxed))
     }
 
     fn install_new_track(&self, track: Arc<DecodedTrack>) {
@@ -609,23 +739,29 @@ impl SharedState {
         self.reset_peaks_flag.store(true, Ordering::Release);
     }
 
-    fn store_meters(&self, levels: &[f32], peaks: &[f32]) {
+    fn store_meters(&self, levels: &[f32], peaks: &[f32], dt_sec: f32) {
         let count = levels.len().min(peaks.len()).min(MAX_BANDS);
         let hold_enabled = self.hold_peaks.load(Ordering::Relaxed);
         let reset_requested = self.reset_peaks_flag.swap(false, Ordering::AcqRel);
+        let decay_lin = 10.0_f32.powf(-(self.peak_decay_db_per_sec() * dt_sec.max(0.0)) / 20.0);
 
         for i in 0..MAX_BANDS {
             if i < count {
-                let lvl = levels[i];
-                let pk = if reset_requested { 0.0 } else { peaks[i] };
+                let lvl = levels[i].max(0.0);
+                let pk = if reset_requested { 0.0 } else { peaks[i].max(0.0) };
                 self.levels[i].store(lvl.to_bits(), Ordering::Relaxed);
                 self.peaks[i].store(pk.to_bits(), Ordering::Relaxed);
 
-                if reset_requested || !hold_enabled {
+                if reset_requested {
                     self.held_peaks[i].store(pk.to_bits(), Ordering::Relaxed);
-                } else {
+                } else if hold_enabled {
                     let prev_held = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
                     let next_held = prev_held.max(pk).max(lvl);
+                    self.held_peaks[i].store(next_held.to_bits(), Ordering::Relaxed);
+                } else {
+                    let prev_held = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
+                    let decayed = prev_held * decay_lin;
+                    let next_held = decayed.max(pk).max(lvl);
                     self.held_peaks[i].store(next_held.to_bits(), Ordering::Relaxed);
                 }
             } else {
@@ -638,17 +774,11 @@ impl SharedState {
 
     fn load_meters(&self, count: usize) -> (Vec<f32>, Vec<f32>) {
         let n = count.min(MAX_BANDS);
-        let hold_enabled = self.hold_peaks.load(Ordering::Relaxed);
         let mut levels = Vec::with_capacity(n);
         let mut peaks = Vec::with_capacity(n);
         for i in 0..n {
             levels.push(f32::from_bits(self.levels[i].load(Ordering::Relaxed)));
-            let pk = if hold_enabled {
-                f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed))
-            } else {
-                f32::from_bits(self.peaks[i].load(Ordering::Relaxed))
-            };
-            peaks.push(pk);
+            peaks.push(f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed)));
         }
         (levels, peaks)
     }
@@ -923,6 +1053,7 @@ struct StandaloneApp {
     state: Arc<SharedState>,
     scrub_drag_norm: Option<f32>,
     input_devices: Vec<String>,
+    show_ballistics_panel: bool,
 }
 
 impl StandaloneApp {
@@ -1004,6 +1135,14 @@ impl StandaloneApp {
         );
     }
 
+    fn db_ticks_for_floor(min_db: f32) -> Vec<f32> {
+        if min_db <= -55.0 {
+            vec![0.0, -12.0, -24.0, -36.0, -48.0, -60.0]
+        } else {
+            vec![0.0, -12.0, -24.0, -36.0, -48.0]
+        }
+    }
+
     fn draw_vertical_bars(
         &self,
         ui: &mut egui::Ui,
@@ -1011,20 +1150,23 @@ impl StandaloneApp {
         levels: &[f32],
         peaks: &[f32],
         avail: egui::Vec2,
+        min_db: f32,
+        compact: bool,
     ) {
         let n = levels.len().max(1);
+        let span_db = (MAX_DB_CEILING - min_db).max(1.0);
         let scale_axis_width = 46.0_f32;
-        let gap = 8.0_f32;
-        let top_margin = 16.0_f32;
+        let gap = if compact { 5.0_f32 } else { 8.0_f32 };
+        let top_margin = if compact { 12.0_f32 } else { 16.0_f32 };
         let bottom_margin = 6.0_f32;
-        let label_row_height = 24.0_f32;
+        let label_row_height = if compact { 20.0_f32 } else { 24.0_f32 };
         let grid_area_width = (avail.x - scale_axis_width - 10.0).max(60.0);
         let total_gaps = gap * (n.saturating_sub(1)) as f32;
         let col_width = ((grid_area_width - total_gaps) / n as f32).max(18.0);
         let meter_height = (avail.y - top_margin - bottom_margin - label_row_height).max(64.0);
 
-        let db_ticks: [f32; 5] = [0.0, -12.0, -24.0, -36.0, -48.0];
-        let seg_count = 24_usize;
+        let db_ticks = Self::db_ticks_for_floor(min_db);
+        let seg_count = if compact { 18_usize } else { 24_usize };
         let seg_gap = 2.5_f32;
 
         ui.horizontal(|ui| {
@@ -1042,7 +1184,7 @@ impl StandaloneApp {
             let meter_bottom_y = meter_top_y + meter_height;
 
             for &db in &db_ticks {
-                let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                 let raw_y = meter_bottom_y - meter_height * norm;
                 let clamped_y = raw_y.clamp(meter_top_y + 6.0, meter_bottom_y - 6.0);
                 scale_painter.text(
@@ -1064,7 +1206,10 @@ impl StandaloneApp {
                     egui::vec2(col_width, meter_height),
                 );
 
-                if ui.interact(rect, ui.id().with(("vbar", i)), egui::Sense::click()).clicked() {
+                if ui
+                    .interact(rect, ui.id().with(("vbar", i)), egui::Sense::click())
+                    .clicked()
+                {
                     self.state.reset_held_peaks();
                 }
 
@@ -1072,11 +1217,12 @@ impl StandaloneApp {
                 painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 15, 19));
 
                 let norm_level =
-                    SpectrumAnalyzer::level_to_norm_db(level, -48.0, 0.0).clamp(0.0, 1.0);
+                    SpectrumAnalyzer::level_to_norm_db(level, min_db, MAX_DB_CEILING).clamp(0.0, 1.0);
                 let norm_peak =
-                    SpectrumAnalyzer::level_to_norm_db(peaks[i], -48.0, 0.0).clamp(0.0, 1.0);
-                let db_val = level_to_db_value(level);
-                let peak_db_val = level_to_db_value(peaks[i]);
+                    SpectrumAnalyzer::level_to_norm_db(peaks[i], min_db, MAX_DB_CEILING)
+                        .clamp(0.0, 1.0);
+                let db_val = level_to_db_value(level, min_db);
+                let peak_db_val = level_to_db_value(peaks[i], min_db);
                 let is_clip = db_val >= -2.0 || peak_db_val >= -1.0;
 
                 let total_seg_gaps = seg_gap * (seg_count.saturating_sub(1)) as f32;
@@ -1127,7 +1273,7 @@ impl StandaloneApp {
                 };
 
                 for &db in &db_ticks {
-                    let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                    let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                     let y = rect.max.y - 2.0 - norm * (meter_height - 4.0);
                     let line_color = if db >= -2.0 {
                         egui::Color32::from_rgba_unmultiplied(255, 80, 60, 110)
@@ -1148,7 +1294,7 @@ impl StandaloneApp {
                 painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, border_color));
 
                 let shown_val = if hold_active { peaks[i] } else { level };
-                let db_text = level_to_db_string(shown_val);
+                let db_text = level_to_db_string(shown_val, min_db);
                 let font_size = if col_width >= 76.0 {
                     11.5
                 } else if col_width >= 48.0 {
@@ -1206,23 +1352,28 @@ impl StandaloneApp {
         levels: &[f32],
         peaks: &[f32],
         avail: egui::Vec2,
+        min_db: f32,
+        compact: bool,
     ) {
         let n = levels.len().max(1);
+        let span_db = (MAX_DB_CEILING - min_db).max(1.0);
         let band_label_width = 72.0_f32;
         let db_readout_width = 82.0_f32;
         let right_pad = 18.0_f32;
-        let row_gap = 8.0_f32;
-        let scale_header_height = 24.0_f32;
+        let row_gap = if compact { 4.0_f32 } else { 8.0_f32 };
+        let scale_header_height = if compact { 20.0_f32 } else { 24.0_f32 };
         let bottom_pad = 6.0_f32;
 
         let total_gaps = row_gap * (n.saturating_sub(1)) as f32;
+        let min_row_h = if compact { 15.0_f32 } else { 20.0_f32 };
         let row_height =
-            ((avail.y - scale_header_height - bottom_pad - total_gaps) / n as f32).max(20.0);
+            ((avail.y - scale_header_height - bottom_pad - total_gaps) / n as f32).max(min_row_h);
         let bar_area_width =
             (avail.x - band_label_width - db_readout_width - right_pad - 12.0).max(80.0);
 
-        let db_ticks: [f32; 5] = [-48.0, -36.0, -24.0, -12.0, 0.0];
-        let seg_count = 32_usize;
+        let mut db_ticks = Self::db_ticks_for_floor(min_db);
+        db_ticks.reverse(); // ascending from min_db to 0.0 for left-to-right axis
+        let seg_count = if compact { 24_usize } else { 32_usize };
         let seg_gap = 2.5_f32;
 
         let origin = ui.cursor().min;
@@ -1235,9 +1386,9 @@ impl StandaloneApp {
         {
             let painter = ui.painter();
             for &db in &db_ticks {
-                let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                 let raw_x = bars_x0 + 2.0 + norm * (bar_area_width - 4.0);
-                let clamped_x = raw_x.clamp(bars_x0 + 18.0, bars_x1 - 28.0);
+                let clamped_x = raw_x.clamp(bars_x0 + 18.0, bars_x1 - 14.0);
                 painter.text(
                     egui::pos2(clamped_x, origin.y + scale_header_height * 0.5),
                     egui::Align2::CENTER_CENTER,
@@ -1257,7 +1408,10 @@ impl StandaloneApp {
                 egui::vec2(bar_area_width, row_height),
             );
 
-            if ui.interact(rect, ui.id().with(("hbar", i)), egui::Sense::click()).clicked() {
+            if ui
+                .interact(rect, ui.id().with(("hbar", i)), egui::Sense::click())
+                .clicked()
+            {
                 self.state.reset_held_peaks();
             }
 
@@ -1273,11 +1427,12 @@ impl StandaloneApp {
             painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 15, 19));
 
             let norm_level =
-                SpectrumAnalyzer::level_to_norm_db(level, -48.0, 0.0).clamp(0.0, 1.0);
+                SpectrumAnalyzer::level_to_norm_db(level, min_db, MAX_DB_CEILING).clamp(0.0, 1.0);
             let norm_peak =
-                SpectrumAnalyzer::level_to_norm_db(peaks[i], -48.0, 0.0).clamp(0.0, 1.0);
-            let db_val = level_to_db_value(level);
-            let peak_db_val = level_to_db_value(peaks[i]);
+                SpectrumAnalyzer::level_to_norm_db(peaks[i], min_db, MAX_DB_CEILING)
+                    .clamp(0.0, 1.0);
+            let db_val = level_to_db_value(level, min_db);
+            let peak_db_val = level_to_db_value(peaks[i], min_db);
             let is_clip = db_val >= -2.0 || peak_db_val >= -1.0;
 
             let total_seg_gaps = seg_gap * (seg_count.saturating_sub(1)) as f32;
@@ -1324,7 +1479,7 @@ impl StandaloneApp {
             }
 
             for &db in &db_ticks {
-                let norm = ((db - (-48.0)) / 48.0).clamp(0.0, 1.0);
+                let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                 let x = rect.min.x + 2.0 + norm * (bar_area_width - 4.0);
                 let line_color = if db >= -2.0 {
                     egui::Color32::from_rgba_unmultiplied(255, 80, 60, 110)
@@ -1345,7 +1500,7 @@ impl StandaloneApp {
             painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, border_color));
 
             let shown_val = if hold_active { peaks[i] } else { level };
-            let db_text = level_to_db_string(shown_val);
+            let db_text = level_to_db_string(shown_val, min_db);
             let left_pinned_x = rect.min.x + 28.0;
             let active_tip_x =
                 rect.min.x + 2.0 + norm_level.max(norm_peak) * (bar_area_width - 4.0) - 26.0;
@@ -1393,10 +1548,31 @@ impl eframe::App for StandaloneApp {
         self.handle_dropped_files(ctx);
 
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let compact = self.state.compact_ui.load(Ordering::Relaxed);
+        let min_db = self.state.db_floor().min_db();
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-            ui.heading("KITT Mastering Visualizer (Standalone)");
+            ui.spacing_mut().item_spacing = if compact {
+                egui::vec2(5.0, 3.0)
+            } else {
+                egui::vec2(6.0, 5.0)
+            };
+
+            ui.horizontal(|ui| {
+                ui.heading("BandScope");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut is_compact = compact;
+                    if ui.toggle_value(&mut is_compact, "Compact").changed() {
+                        self.state.compact_ui.store(is_compact, Ordering::Relaxed);
+                    }
+                    if ui
+                        .selectable_label(self.show_ballistics_panel, "Ballistics & Scale")
+                        .clicked()
+                    {
+                        self.show_ballistics_panel = !self.show_ballistics_panel;
+                    }
+                });
+            });
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1431,7 +1607,7 @@ impl eframe::App for StandaloneApp {
                         .unwrap_or_else(|| String::from("System Default"));
                     egui::ComboBox::from_id_salt("live_input_device_combo")
                         .selected_text(&selected_label)
-                        .width(165.0)
+                        .width(195.0)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(
@@ -1443,9 +1619,8 @@ impl eframe::App for StandaloneApp {
                                 self.state.set_selected_input_device(None);
                             }
                             for dev_name in &self.input_devices {
-                                let is_sel =
-                                    self.state.selected_input_device().as_deref()
-                                        == Some(dev_name.as_str());
+                                let is_sel = self.state.selected_input_device().as_deref()
+                                    == Some(dev_name.as_str());
                                 if ui.selectable_label(is_sel, dev_name).clicked() {
                                     self.state
                                         .set_selected_input_device(Some(dev_name.clone()));
@@ -1555,17 +1730,14 @@ impl eframe::App for StandaloneApp {
                     (BandCount::Eight, "8"),
                     (BandCount::Twelve, "12"),
                 ] {
-                    if ui
-                        .selectable_label(current_bands == count, label)
-                        .clicked()
-                    {
+                    if ui.selectable_label(current_bands == count, label).clicked() {
                         self.state.set_band_count(count);
                     }
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
                 ui.label(egui::RichText::new("Orientation:").strong());
                 let current_orientation = self.state.orientation();
@@ -1578,9 +1750,9 @@ impl eframe::App for StandaloneApp {
                     }
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
                 let mut hold_peaks = self.state.hold_peaks.load(Ordering::Relaxed);
                 if ui.checkbox(&mut hold_peaks, "Hold Peaks").changed() {
@@ -1590,15 +1762,20 @@ impl eframe::App for StandaloneApp {
                     self.state.reset_held_peaks();
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+
+                let mut auto_gain = self.state.auto_gain.load(Ordering::Relaxed);
+                if ui.checkbox(&mut auto_gain, "Auto-Gain").changed() {
+                    self.state.auto_gain.store(auto_gain, Ordering::Relaxed);
+                }
 
                 let mut gain = self.state.gain();
                 if ui
                     .add(
                         egui::Slider::new(&mut gain, 0.0..=2.0)
-                            .text("Amplitude")
+                            .text("Gain")
                             .clamping(egui::SliderClamping::Always),
                     )
                     .changed()
@@ -1606,6 +1783,76 @@ impl eframe::App for StandaloneApp {
                     self.state.set_gain(gain);
                 }
             });
+
+            if self.show_ballistics_panel {
+                ui.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        ui.label(egui::RichText::new("Range:").strong());
+                        let current_floor = self.state.db_floor();
+                        for floor in [DbFloor::Minus48, DbFloor::Minus60] {
+                            if ui
+                                .selectable_label(current_floor == floor, floor.label())
+                                .clicked()
+                            {
+                                self.state.set_db_floor(floor);
+                            }
+                        }
+
+                        ui.separator();
+
+                        ui.label(egui::RichText::new("Weighting:").strong());
+                        let current_weight = self.state.weighting();
+                        for w in [WeightingMode::Flat, WeightingMode::TiltPlus3Db] {
+                            if ui
+                                .selectable_label(current_weight == w, w.label())
+                                .clicked()
+                            {
+                                self.state.set_weighting(w);
+                            }
+                        }
+
+                        ui.separator();
+
+                        let mut attack = self.state.attack_ms();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut attack, 1.0..=200.0)
+                                    .text("Attack ms")
+                                    .clamping(egui::SliderClamping::Always),
+                            )
+                            .changed()
+                        {
+                            self.state.set_attack_ms(attack);
+                        }
+
+                        let mut release = self.state.release_ms();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut release, 20.0..=1000.0)
+                                    .text("Release ms")
+                                    .clamping(egui::SliderClamping::Always),
+                            )
+                            .changed()
+                        {
+                            self.state.set_release_ms(release);
+                        }
+
+                        let mut decay = self.state.peak_decay_db_per_sec();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut decay, 1.0..=60.0)
+                                    .text("Peak Fall dB/s")
+                                    .clamping(egui::SliderClamping::Always),
+                            )
+                            .changed()
+                        {
+                            self.state.set_peak_decay_db_per_sec(decay);
+                        }
+                    });
+                });
+            }
 
             let status_text = match self.state.mode() {
                 SignalMode::LiveInput => self.state.status(),
@@ -1617,7 +1864,7 @@ impl eframe::App for StandaloneApp {
             };
             ui.add_space(2.0);
             ui.add_sized(
-                [ui.available_width(), 24.0],
+                [ui.available_width(), if compact { 18.0 } else { 24.0 }],
                 egui::Label::new(
                     egui::RichText::new(status_text)
                         .small()
@@ -1643,10 +1890,10 @@ impl eframe::App for StandaloneApp {
 
             match self.state.orientation() {
                 MeterOrientation::Vertical => {
-                    self.draw_vertical_bars(ui, labels, &levels, &peaks, avail);
+                    self.draw_vertical_bars(ui, labels, &levels, &peaks, avail, min_db, compact);
                 }
                 MeterOrientation::Horizontal => {
-                    self.draw_horizontal_bars(ui, labels, &levels, &peaks, avail);
+                    self.draw_horizontal_bars(ui, labels, &levels, &peaks, avail, min_db, compact);
                 }
             }
 
@@ -1703,13 +1950,19 @@ fn main() -> eframe::Result {
         let mut offline_file_pos: usize = 0;
         let mut last_offline_path: Option<PathBuf> = None;
         let mut block = vec![0.0_f32; block_size];
+        let mut smoothed_levels = [0.0_f32; MAX_BANDS];
+        let mut smoothed_peaks = [0.0_f32; MAX_BANDS];
         let mut phase = 0.0_f32;
         let mut rng_state = 0x1234_5678_u32;
 
         while dsp_state.running.load(Ordering::Relaxed) {
+            let tick_dt = 0.012_f32;
             let mode = dsp_state.mode();
             let desired_bands = dsp_state.band_count();
-            let gain = dsp_state.gain();
+            let weighting = dsp_state.weighting();
+            let auto_gain_enabled = dsp_state.auto_gain.load(Ordering::Relaxed);
+            let mut trim = dsp_state.auto_gain_trim();
+            let effective_gain = dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0 };
 
             if desired_bands != active_bands {
                 active_bands = desired_bands;
@@ -1738,8 +1991,22 @@ fn main() -> eframe::Result {
 
                     let popped = pop_live_block_lockfree(&mut live_cons, &mut block);
                     if popped > 0 {
+                        if auto_gain_enabled {
+                            let rms = (block[..popped]
+                                .iter()
+                                .map(|s| s * s)
+                                .sum::<f32>()
+                                / popped as f32)
+                                .sqrt();
+                            if rms > 1e-4 {
+                                let target_rms = 0.12_f32;
+                                let desired_trim = (target_rms / rms).clamp(0.25, 6.0);
+                                trim += (desired_trim - trim) * 0.08;
+                                dsp_state.set_auto_gain_trim(trim);
+                            }
+                        }
                         for s in &mut block[..popped] {
-                            *s *= gain;
+                            *s *= effective_gain;
                         }
                         analyzer.process_block(&block[..popped]);
                     } else {
@@ -1807,11 +2074,11 @@ fn main() -> eframe::Result {
                                 let len = track_arc.samples.len();
                                 for sample in &mut block {
                                     if offline_file_pos < len {
-                                        *sample = track_arc.samples[offline_file_pos] * gain;
+                                        *sample = track_arc.samples[offline_file_pos] * effective_gain;
                                         offline_file_pos += 1;
                                     } else if should_loop && len > 0 {
                                         offline_file_pos = 0;
-                                        *sample = track_arc.samples[offline_file_pos] * gain;
+                                        *sample = track_arc.samples[offline_file_pos] * effective_gain;
                                         offline_file_pos += 1;
                                     } else {
                                         *sample = 0.0;
@@ -1858,14 +2125,38 @@ fn main() -> eframe::Result {
                                 }
                             }
                         };
-                        *sample = raw * gain;
+                        *sample = raw * effective_gain;
                     }
 
                     analyzer.process_block(&block);
                 }
             }
 
-            dsp_state.store_meters(&analyzer.levels, &analyzer.peaks);
+            let count = analyzer.levels.len().min(analyzer.peaks.len()).min(MAX_BANDS);
+            let attack_sec = (dsp_state.attack_ms() / 1000.0).max(0.001);
+            let release_sec = (dsp_state.release_ms() / 1000.0).max(0.01);
+            let alpha_attack = 1.0 - (-tick_dt / attack_sec).exp();
+            let alpha_release = 1.0 - (-tick_dt / release_sec).exp();
+
+            let mut out_levels = [0.0_f32; MAX_BANDS];
+            let mut out_peaks = [0.0_f32; MAX_BANDS];
+            for i in 0..count {
+                let w = weighting.band_gain_linear(i, count);
+                let target_lvl = (analyzer.levels[i] * w).max(0.0);
+                let coeff = if target_lvl >= smoothed_levels[i] {
+                    alpha_attack
+                } else {
+                    alpha_release
+                };
+                smoothed_levels[i] += (target_lvl - smoothed_levels[i]) * coeff;
+
+                let target_pk = (analyzer.peaks[i] * w).max(smoothed_levels[i]);
+                smoothed_peaks[i] = smoothed_peaks[i].max(target_pk);
+                out_levels[i] = smoothed_levels[i];
+                out_peaks[i] = smoothed_peaks[i];
+            }
+
+            dsp_state.store_meters(&out_levels[..count], &out_peaks[..count], tick_dt);
             thread::sleep(Duration::from_millis(12));
         }
 
@@ -1874,19 +2165,22 @@ fn main() -> eframe::Result {
         }
     });
 
+    // Attach decoded RGBA `egui::IconData` here via `ViewportBuilder::with_icon(...)`
+    // once an image/ICNS decoder is wired into the standalone crate.
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 400.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 420.0]),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "KITT Visualizer Standalone",
+        "BandScope",
         options,
         Box::new(move |_cc| {
             Ok(Box::new(StandaloneApp {
                 state,
                 scrub_drag_norm: None,
                 input_devices: initial_devices,
+                show_ballistics_panel: false,
             }))
         }),
     );
