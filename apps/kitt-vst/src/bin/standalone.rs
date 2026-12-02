@@ -142,14 +142,14 @@ impl WeightingMode {
 
     fn band_gain_linear(self, band_idx: usize, band_count: usize) -> f32 {
         match self {
-            Self::Flat => 1.0,
+            Self::Flat => 1.0_f32,
             Self::TiltPlus3Db => {
                 if band_count <= 1 {
-                    return 1.0;
+                    return 1.0_f32;
                 }
                 let norm = band_idx as f32 / (band_count - 1) as f32;
-                let db_offset = -3.0 + norm * 6.0;
-                10.0_f32.powf(db_offset / 20.0)
+                let db_offset = -3.0_f32 + norm * 6.0_f32;
+                10.0_f32.powf(db_offset / 20.0_f32)
             }
         }
     }
@@ -191,13 +191,13 @@ fn format_mm_ss(seconds: f32) -> String {
 
 fn segment_color(frac: f32, is_clip_zone: bool) -> egui::Color32 {
     if is_clip_zone || frac >= 0.94 {
-        egui::Color32::from_rgb(255, 75, 50)
+        egui::Color32::from_rgb(255, 82, 56)
     } else if frac >= 0.81 {
-        egui::Color32::from_rgb(245, 165, 25)
+        egui::Color32::from_rgb(248, 172, 32)
     } else if frac >= 0.50 {
-        egui::Color32::from_rgb(210, 42, 35)
+        egui::Color32::from_rgb(214, 48, 38)
     } else {
-        egui::Color32::from_rgb(125, 18, 22)
+        egui::Color32::from_rgb(122, 20, 24)
     }
 }
 
@@ -230,6 +230,67 @@ fn pick_audio_file_native() -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(path_str))
     }
+}
+
+fn apply_pro_style(ctx: &egui::Context, compact: bool) {
+    let mut style = (*ctx.style()).clone();
+
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(if compact { 15.0 } else { 17.0 }),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(if compact { 11.5 } else { 12.5 }),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(if compact { 11.0 } else { 12.0 }),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::monospace(if compact { 10.5 } else { 11.5 }),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional(if compact { 10.0 } else { 11.0 }),
+    );
+
+    style.visuals.dark_mode = true;
+    style.visuals.panel_fill = egui::Color32::from_rgb(20, 22, 27);
+    style.visuals.window_fill = egui::Color32::from_rgb(20, 22, 27);
+    style.visuals.extreme_bg_color = egui::Color32::from_rgb(13, 15, 19);
+    style.visuals.faint_bg_color = egui::Color32::from_rgb(27, 30, 36);
+
+    style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(26, 29, 35);
+    style.visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 53, 62));
+    style.visuals.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(205, 210, 220));
+
+    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(33, 37, 45);
+    style.visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(62, 68, 80));
+    style.visuals.widgets.inactive.fg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(220, 224, 232));
+
+    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 52, 64);
+    style.visuals.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 175, 235));
+    style.visuals.widgets.hovered.fg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+
+    style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 96, 156);
+    style.visuals.widgets.active.bg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(130, 195, 255));
+    style.visuals.widgets.active.fg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+
+    style.visuals.selection.bg_fill = egui::Color32::from_rgb(42, 96, 156);
+    style.visuals.selection.stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(140, 205, 255));
+
+    ctx.set_style(style);
 }
 
 #[derive(Clone)]
@@ -474,7 +535,10 @@ fn load_audio_file_mono(path: &Path) -> Result<DecodedTrack, String> {
         return Err(format!("Invalid path: file not found at {}", path.display()));
     }
     if path.is_dir() {
-        return Err(format!("Invalid path: '{}' is a directory, not a file", path.display()));
+        return Err(format!(
+            "Invalid path: '{}' is a directory, not a file",
+            path.display()
+        ));
     }
     let ext = path
         .extension()
@@ -1074,13 +1138,13 @@ fn try_start_file_playback_stream(
             let auto_trim = if cb_state.auto_gain.load(Ordering::Relaxed) {
                 cb_state.auto_gain_trim()
             } else {
-                1.0
+                1.0_f32
             };
             let gain = base_gain * auto_trim;
             let step = if out_sr > 1.0 {
                 (track.sample_rate / out_sr) as f64
             } else {
-                1.0
+                1.0_f64
             };
 
             if paused || track.samples.is_empty() {
@@ -1174,6 +1238,7 @@ struct StandaloneApp {
     scrub_drag_norm: Option<f32>,
     input_devices: Vec<String>,
     show_ballistics_panel: bool,
+    applied_compact_style: Option<bool>,
 }
 
 impl StandaloneApp {
@@ -1232,6 +1297,22 @@ impl StandaloneApp {
         }
     }
 
+    fn handle_shortcuts(&self, ctx: &egui::Context, current_mode: SignalMode) {
+        let text_focused = ctx.memory(|m| m.focused().is_some());
+        if text_focused {
+            return;
+        }
+        ctx.input(|i| {
+            if current_mode == SignalMode::AudioFile && i.key_pressed(egui::Key::Space) {
+                let paused = self.state.file_paused.load(Ordering::Relaxed);
+                self.state.file_paused.store(!paused, Ordering::Relaxed);
+            }
+            if i.key_pressed(egui::Key::R) {
+                self.state.reset_held_peaks();
+            }
+        });
+    }
+
     fn draw_db_label_with_shadow(
         painter: &egui::Painter,
         pos: egui::Pos2,
@@ -1244,7 +1325,7 @@ impl StandaloneApp {
             egui::Align2::CENTER_CENTER,
             text,
             egui::FontId::monospace(font_size),
-            egui::Color32::BLACK,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 220),
         );
         painter.text(
             pos,
@@ -1277,12 +1358,12 @@ impl StandaloneApp {
     ) {
         let n = levels.len().max(1);
         let span_db = (MAX_DB_CEILING - min_db).max(1.0);
-        let scale_axis_width = 46.0_f32;
-        let gap = if compact { 5.0_f32 } else { 8.0_f32 };
+        let scale_axis_width = 48.0_f32;
+        let gap = if compact { 6.0_f32 } else { 9.0_f32 };
         let top_margin = if compact { 12.0_f32 } else { 16.0_f32 };
         let bottom_margin = 6.0_f32;
-        let label_row_height = if compact { 20.0_f32 } else { 24.0_f32 };
-        let grid_area_width = (avail.x - scale_axis_width - 10.0).max(60.0);
+        let label_row_height = if compact { 22.0_f32 } else { 26.0_f32 };
+        let grid_area_width = (avail.x - scale_axis_width - 12.0).max(60.0);
         let total_gaps = gap * (n.saturating_sub(1)) as f32;
         let min_col_w = if n == 8 { 28.0_f32 } else { 18.0_f32 };
         let col_width = ((grid_area_width - total_gaps) / n as f32).max(min_col_w);
@@ -1290,8 +1371,8 @@ impl StandaloneApp {
 
         let (all_ticks, tick_len) = Self::db_ticks_for_floor(min_db);
         let db_ticks = &all_ticks[..tick_len];
-        let seg_count = if compact { 18_usize } else { 24_usize };
-        let seg_gap = 2.5_f32;
+        let seg_count = if compact { 20_usize } else { 26_usize };
+        let seg_gap = 2.2_f32;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1312,11 +1393,15 @@ impl StandaloneApp {
                 let raw_y = meter_bottom_y - meter_height * norm;
                 let clamped_y = raw_y.clamp(meter_top_y + 6.0, meter_bottom_y - 6.0);
                 scale_painter.text(
-                    egui::pos2(scale_rect.right() - 5.0, clamped_y),
+                    egui::pos2(scale_rect.right() - 6.0, clamped_y),
                     egui::Align2::RIGHT_CENTER,
                     format!("{db:.0}"),
-                    egui::FontId::monospace(9.5),
-                    egui::Color32::from_rgb(160, 165, 175),
+                    egui::FontId::monospace(10.0),
+                    if db >= -1.0 {
+                        egui::Color32::from_rgb(235, 110, 95)
+                    } else {
+                        egui::Color32::from_rgb(162, 168, 180)
+                    },
                 );
             }
 
@@ -1338,7 +1423,7 @@ impl StandaloneApp {
                 }
 
                 let painter = ui.painter();
-                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 15, 19));
+                painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 14, 18));
 
                 let norm_level =
                     SpectrumAnalyzer::level_to_norm_db(level, min_db, MAX_DB_CEILING).clamp(0.0, 1.0);
@@ -1372,7 +1457,7 @@ impl StandaloneApp {
                         painter.rect_filled(
                             seg_rect,
                             1.5,
-                            egui::Color32::from_rgb(34, 24, 26),
+                            egui::Color32::from_rgb(28, 22, 26),
                         );
                     }
                 }
@@ -1391,14 +1476,14 @@ impl StandaloneApp {
                             painter.rect_filled(
                                 ref_rect,
                                 1.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 210, 255, 130),
+                                egui::Color32::from_rgba_unmultiplied(110, 205, 255, 135),
                             );
                             painter.rect_stroke(
                                 ref_rect,
                                 1.0,
                                 egui::Stroke::new(
                                     1.0_f32,
-                                    egui::Color32::from_rgba_unmultiplied(180, 235, 255, 210),
+                                    egui::Color32::from_rgba_unmultiplied(185, 238, 255, 220),
                                 ),
                             );
                         }
@@ -1413,11 +1498,11 @@ impl StandaloneApp {
                         egui::pos2(rect.max.x - 1.5, py.max(peak_top + 2.0)),
                     );
                     let peak_color = if peak_db_val >= -2.0 || is_latched_clip {
-                        egui::Color32::from_rgb(255, 90, 60)
+                        egui::Color32::from_rgb(255, 96, 68)
                     } else if hold_active {
-                        egui::Color32::from_rgb(100, 220, 255)
+                        egui::Color32::from_rgb(95, 220, 255)
                     } else {
-                        egui::Color32::from_rgb(255, 225, 70)
+                        egui::Color32::from_rgb(255, 224, 72)
                     };
                     painter.rect_filled(peak_rect, 1.0, peak_color);
                     Some(peak_top)
@@ -1429,9 +1514,9 @@ impl StandaloneApp {
                     let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                     let y = rect.max.y - 2.0 - norm * (meter_height - 4.0);
                     let line_color = if db >= -2.0 {
-                        egui::Color32::from_rgba_unmultiplied(255, 80, 60, 110)
+                        egui::Color32::from_rgba_unmultiplied(255, 85, 65, 115)
                     } else {
-                        egui::Color32::from_rgba_unmultiplied(220, 225, 235, 42)
+                        egui::Color32::from_rgba_unmultiplied(220, 226, 238, 38)
                     };
                     painter.line_segment(
                         [egui::pos2(rect.min.x + 1.0, y), egui::pos2(rect.max.x - 1.0, y)],
@@ -1440,15 +1525,15 @@ impl StandaloneApp {
                 }
 
                 let border_color = if is_latched_clip {
-                    egui::Color32::from_rgb(255, 65, 50)
+                    egui::Color32::from_rgb(255, 70, 54)
                 } else if is_clip {
-                    egui::Color32::from_rgb(255, 90, 65)
+                    egui::Color32::from_rgb(255, 95, 70)
                 } else {
-                    egui::Color32::from_rgb(80, 84, 92)
+                    egui::Color32::from_rgb(66, 72, 84)
                 };
                 painter.rect_stroke(
                     rect,
-                    3.0,
+                    4.0,
                     egui::Stroke::new(
                         if is_latched_clip { 1.6_f32 } else { 1.0_f32 },
                         border_color,
@@ -1460,7 +1545,7 @@ impl StandaloneApp {
                         egui::pos2(rect.min.x + 2.0, rect.min.y + 2.0),
                         egui::pos2(rect.max.x - 2.0, (rect.min.y + 15.0).min(rect.max.y - 2.0)),
                     );
-                    painter.rect_filled(badge_rect, 2.0, egui::Color32::from_rgb(220, 35, 30));
+                    painter.rect_filled(badge_rect, 2.0, egui::Color32::from_rgb(218, 36, 32));
                     painter.text(
                         badge_rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -1502,11 +1587,11 @@ impl StandaloneApp {
                 }
                 let clamped_y = target_y.clamp(min_label_y, bottom_pinned_y.max(min_label_y));
                 let text_color = if is_clip {
-                    egui::Color32::from_rgb(255, 235, 130)
+                    egui::Color32::from_rgb(255, 236, 138)
                 } else if hold_active {
-                    egui::Color32::from_rgb(165, 235, 255)
+                    egui::Color32::from_rgb(165, 236, 255)
                 } else {
-                    egui::Color32::WHITE
+                    egui::Color32::from_rgb(245, 247, 250)
                 };
                 Self::draw_db_label_with_shadow(
                     painter,
@@ -1517,13 +1602,13 @@ impl StandaloneApp {
                 );
 
                 let lbl = labels[i];
-                let lbl_font_size = if lbl.len() > 7 { 9.5 } else { 11.0 };
+                let lbl_font_size = if lbl.len() > 7 { 10.0 } else { 11.5 };
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y + label_row_height * 0.5),
                     egui::Align2::CENTER_CENTER,
                     lbl,
                     egui::FontId::proportional(lbl_font_size),
-                    egui::Color32::from_rgb(205, 208, 214),
+                    egui::Color32::from_rgb(212, 216, 224),
                 );
             }
         });
@@ -1543,10 +1628,10 @@ impl StandaloneApp {
     ) {
         let n = levels.len().max(1);
         let span_db = (MAX_DB_CEILING - min_db).max(1.0);
-        let band_label_width = 72.0_f32;
-        let db_readout_width = 82.0_f32;
+        let band_label_width = 76.0_f32;
+        let db_readout_width = 86.0_f32;
         let right_pad = 18.0_f32;
-        let row_gap = if compact { 4.0_f32 } else { 8.0_f32 };
+        let row_gap = if compact { 4.5_f32 } else { 8.0_f32 };
         let scale_header_height = if compact { 20.0_f32 } else { 24.0_f32 };
         let bottom_pad = 6.0_f32;
 
@@ -1560,8 +1645,8 @@ impl StandaloneApp {
         let (mut all_ticks, tick_len) = Self::db_ticks_for_floor(min_db);
         all_ticks[..tick_len].reverse();
         let db_ticks = &all_ticks[..tick_len];
-        let seg_count = if compact { 24_usize } else { 32_usize };
-        let seg_gap = 2.5_f32;
+        let seg_count = if compact { 26_usize } else { 34_usize };
+        let seg_gap = 2.2_f32;
 
         let origin = ui.cursor().min;
         let hold_active = self.state.hold_peaks.load(Ordering::Relaxed);
@@ -1580,8 +1665,8 @@ impl StandaloneApp {
                     egui::pos2(clamped_x, origin.y + scale_header_height * 0.5),
                     egui::Align2::CENTER_CENTER,
                     format!("{db:.0}"),
-                    egui::FontId::monospace(9.5),
-                    egui::Color32::from_rgb(160, 165, 175),
+                    egui::FontId::monospace(10.0),
+                    egui::Color32::from_rgb(162, 168, 180),
                 );
             }
         }
@@ -1604,14 +1689,14 @@ impl StandaloneApp {
 
             let painter = ui.painter();
             painter.text(
-                egui::pos2(origin.x + band_label_width - 4.0, rect.center().y),
+                egui::pos2(origin.x + band_label_width - 5.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 labels[i],
                 egui::FontId::proportional(11.5),
-                egui::Color32::from_rgb(205, 208, 214),
+                egui::Color32::from_rgb(212, 216, 224),
             );
 
-            painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 15, 19));
+            painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 14, 18));
 
             let norm_level =
                 SpectrumAnalyzer::level_to_norm_db(level, min_db, MAX_DB_CEILING).clamp(0.0, 1.0);
@@ -1644,7 +1729,7 @@ impl StandaloneApp {
                     painter.rect_filled(
                         seg_rect,
                         1.5,
-                        egui::Color32::from_rgb(34, 24, 26),
+                        egui::Color32::from_rgb(28, 22, 26),
                     );
                 }
             }
@@ -1663,14 +1748,14 @@ impl StandaloneApp {
                         painter.rect_filled(
                             ref_rect,
                             1.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 210, 255, 130),
+                            egui::Color32::from_rgba_unmultiplied(110, 205, 255, 135),
                         );
                         painter.rect_stroke(
                             ref_rect,
                             1.0,
                             egui::Stroke::new(
                                 1.0_f32,
-                                egui::Color32::from_rgba_unmultiplied(180, 235, 255, 210),
+                                egui::Color32::from_rgba_unmultiplied(185, 238, 255, 220),
                             ),
                         );
                     }
@@ -1685,11 +1770,11 @@ impl StandaloneApp {
                     egui::pos2(peak_x.max(peak_left + 2.0), rect.max.y - 1.5),
                 );
                 let peak_color = if peak_db_val >= -2.0 || is_latched_clip {
-                    egui::Color32::from_rgb(255, 90, 60)
+                    egui::Color32::from_rgb(255, 96, 68)
                 } else if hold_active {
-                    egui::Color32::from_rgb(100, 220, 255)
+                    egui::Color32::from_rgb(95, 220, 255)
                 } else {
-                    egui::Color32::from_rgb(255, 225, 70)
+                    egui::Color32::from_rgb(255, 224, 72)
                 };
                 painter.rect_filled(peak_rect, 1.0, peak_color);
             }
@@ -1698,9 +1783,9 @@ impl StandaloneApp {
                 let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                 let x = rect.min.x + 2.0 + norm * (bar_area_width - 4.0);
                 let line_color = if db >= -2.0 {
-                    egui::Color32::from_rgba_unmultiplied(255, 80, 60, 110)
+                    egui::Color32::from_rgba_unmultiplied(255, 85, 65, 115)
                 } else {
-                    egui::Color32::from_rgba_unmultiplied(220, 225, 235, 42)
+                    egui::Color32::from_rgba_unmultiplied(220, 226, 238, 38)
                 };
                 painter.line_segment(
                     [egui::pos2(x, rect.min.y + 1.0), egui::pos2(x, rect.max.y - 1.0)],
@@ -1709,15 +1794,15 @@ impl StandaloneApp {
             }
 
             let border_color = if is_latched_clip {
-                egui::Color32::from_rgb(255, 65, 50)
+                egui::Color32::from_rgb(255, 70, 54)
             } else if is_clip {
-                egui::Color32::from_rgb(255, 90, 65)
-                } else {
-                egui::Color32::from_rgb(80, 84, 92)
+                egui::Color32::from_rgb(255, 95, 70)
+            } else {
+                egui::Color32::from_rgb(66, 72, 84)
             };
             painter.rect_stroke(
                 rect,
-                3.0,
+                4.0,
                 egui::Stroke::new(
                     if is_latched_clip { 1.6_f32 } else { 1.0_f32 },
                     border_color,
@@ -1736,17 +1821,17 @@ impl StandaloneApp {
             };
             let clamped_x = target_x.clamp(left_pinned_x, (rect.max.x - 28.0).max(left_pinned_x));
             let text_color = if is_clip {
-                egui::Color32::from_rgb(255, 235, 130)
+                egui::Color32::from_rgb(255, 236, 138)
             } else if hold_active {
-                egui::Color32::from_rgb(165, 235, 255)
+                egui::Color32::from_rgb(165, 236, 255)
             } else {
-                egui::Color32::WHITE
+                egui::Color32::from_rgb(245, 247, 250)
             };
             Self::draw_db_label_with_shadow(
                 painter,
                 egui::pos2(clamped_x, rect.center().y),
                 &db_text,
-                10.0,
+                10.5,
                 text_color,
             );
 
@@ -1759,9 +1844,9 @@ impl StandaloneApp {
                 egui::pos2(readout_center_x, rect.center().y),
                 egui::Align2::CENTER_CENTER,
                 &readout_text,
-                egui::FontId::monospace(10.0),
+                egui::FontId::monospace(10.5),
                 if is_latched_clip {
-                    egui::Color32::from_rgb(255, 95, 75)
+                    egui::Color32::from_rgb(255, 96, 72)
                 } else {
                     text_color
                 },
@@ -1778,24 +1863,42 @@ impl StandaloneApp {
 
 impl eframe::App for StandaloneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let compact = self.state.compact_ui.load(Ordering::Relaxed);
+        if self.applied_compact_style != Some(compact) {
+            apply_pro_style(ctx, compact);
+            self.applied_compact_style = Some(compact);
+        }
+
         self.handle_dropped_files(ctx);
 
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let pointer_moving = ctx.input(|i| i.pointer.is_moving() || i.pointer.any_down());
-        let compact = self.state.compact_ui.load(Ordering::Relaxed);
         let min_db = self.state.db_floor().min_db();
         let band_count = self.state.band_count();
         let current_mode = self.state.mode();
 
+        self.handle_shortcuts(ctx, current_mode);
+
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.spacing_mut().item_spacing = if compact {
-                egui::vec2(5.0, 3.0)
+                egui::vec2(6.0, 4.0)
             } else {
-                egui::vec2(6.0, 5.0)
+                egui::vec2(7.0, 6.0)
             };
 
             ui.horizontal(|ui| {
-                ui.heading("BandScope");
+                ui.label(
+                    egui::RichText::new("BANDSCOPE")
+                        .text_style(egui::TextStyle::Heading)
+                        .strong()
+                        .color(egui::Color32::from_rgb(235, 240, 248)),
+                );
+                ui.label(
+                    egui::RichText::new("SPECTRAL ANALYZER")
+                        .monospace()
+                        .small()
+                        .color(egui::Color32::from_rgb(122, 132, 148)),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut is_compact = compact;
                     if ui.toggle_value(&mut is_compact, "Compact").changed() {
@@ -1812,7 +1915,11 @@ impl eframe::App for StandaloneApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(egui::RichText::new("Source:").strong());
+                ui.label(
+                    egui::RichText::new("Source:")
+                        .strong()
+                        .color(egui::Color32::from_rgb(175, 182, 196)),
+                );
                 for mode in [
                     SignalMode::Off,
                     SignalMode::Hz60,
@@ -1842,7 +1949,7 @@ impl eframe::App for StandaloneApp {
                         .unwrap_or_else(|| String::from("System Default"));
                     egui::ComboBox::from_id_salt("live_input_device_combo")
                         .selected_text(&selected_label)
-                        .width(195.0)
+                        .width(200.0)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(
@@ -1871,11 +1978,14 @@ impl eframe::App for StandaloneApp {
             if current_mode == SignalMode::AudioFile {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label("Audio Path:");
+                    ui.label(
+                        egui::RichText::new("Audio Path:")
+                            .color(egui::Color32::from_rgb(175, 182, 196)),
+                    );
                     let mut path_buf = self.state.file_path();
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut path_buf)
-                            .desired_width(240.0)
+                            .desired_width(245.0)
                             .hint_text("Drop .wav/.mp3, Browse, or enter path"),
                     );
                     if response.changed() {
@@ -1925,13 +2035,13 @@ impl eframe::App for StandaloneApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.allocate_ui_with_layout(
-                        egui::vec2(88.0, 18.0),
+                        egui::vec2(92.0, 18.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let label_color = if self.scrub_drag_norm.is_some() {
                                 egui::Color32::from_rgb(120, 215, 255)
                             } else {
-                                ui.visuals().text_color()
+                                egui::Color32::from_rgb(200, 206, 218)
                             };
                             ui.label(
                                 egui::RichText::new(format!(
@@ -1967,7 +2077,11 @@ impl eframe::App for StandaloneApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                ui.label(egui::RichText::new("Bands:").strong());
+                ui.label(
+                    egui::RichText::new("Bands:")
+                        .strong()
+                        .color(egui::Color32::from_rgb(175, 182, 196)),
+                );
                 let current_bands = self.state.band_count();
                 for (count, label) in [
                     (BandCount::Five, "5"),
@@ -1983,7 +2097,11 @@ impl eframe::App for StandaloneApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                ui.label(egui::RichText::new("Orientation:").strong());
+                ui.label(
+                    egui::RichText::new("View:")
+                        .strong()
+                        .color(egui::Color32::from_rgb(175, 182, 196)),
+                );
                 let current_orientation = self.state.orientation();
                 for orient in [MeterOrientation::Vertical, MeterOrientation::Horizontal] {
                     if ui
@@ -2056,7 +2174,11 @@ impl eframe::App for StandaloneApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        ui.label(egui::RichText::new("Range:").strong());
+                        ui.label(
+                            egui::RichText::new("Range:")
+                                .strong()
+                                .color(egui::Color32::from_rgb(175, 182, 196)),
+                        );
                         let current_floor = self.state.db_floor();
                         for floor in [DbFloor::Minus48, DbFloor::Minus60] {
                             if ui
@@ -2069,7 +2191,11 @@ impl eframe::App for StandaloneApp {
 
                         ui.separator();
 
-                        ui.label(egui::RichText::new("Weighting:").strong());
+                        ui.label(
+                            egui::RichText::new("Tilt:")
+                                .strong()
+                                .color(egui::Color32::from_rgb(175, 182, 196)),
+                        );
                         let current_weight = self.state.weighting();
                         for w in [WeightingMode::Flat, WeightingMode::TiltPlus3Db] {
                             if ui
@@ -2131,17 +2257,17 @@ impl eframe::App for StandaloneApp {
                     }
                 }
                 mode => format!(
-                    "Mode: {} | Drop a .wav or .mp3 file anywhere to load (click any meter to reset band peaks/clip)",
+                    "Mode: {} | Drop .wav/.mp3 to load • Click meter or press R to reset peaks/clip • Space toggles file pause",
                     mode.label()
                 ),
             };
             ui.add_space(2.0);
             ui.add_sized(
-                [ui.available_width(), if compact { 20.0 } else { 26.0 }],
+                [ui.available_width(), if compact { 20.0 } else { 24.0 }],
                 egui::Label::new(
                     egui::RichText::new(status_text)
                         .small()
-                        .color(egui::Color32::from_rgb(195, 200, 210)),
+                        .color(egui::Color32::from_rgb(154, 162, 178)),
                 )
                 .truncate(),
             );
@@ -2234,11 +2360,12 @@ impl eframe::App for StandaloneApp {
                 );
             }
 
-            let repaint_delay = if current_mode == SignalMode::Off && !any_non_zero && !pointer_moving && !is_hovering_files {
-                Duration::from_millis(60)
-            } else {
-                Duration::from_millis(16)
-            };
+            let repaint_delay =
+                if current_mode == SignalMode::Off && !any_non_zero && !pointer_moving && !is_hovering_files {
+                    Duration::from_millis(60)
+                } else {
+                    Duration::from_millis(16)
+                };
             ctx.request_repaint_after(repaint_delay);
         });
     }
@@ -2542,6 +2669,7 @@ fn main() -> eframe::Result {
                 scrub_drag_norm: None,
                 input_devices: initial_devices,
                 show_ballistics_panel: false,
+                applied_compact_style: None,
             }))
         }),
     );
