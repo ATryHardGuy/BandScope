@@ -6,6 +6,7 @@ use std::f32::consts::PI;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,6 +16,7 @@ const MAX_BANDS: usize = 12;
 const LIVE_RING_CAPACITY: usize = 16384;
 const FILE_RING_CAPACITY: usize = 65536;
 const MAX_DB_CEILING: f32 = 0.0;
+const CLIP_LATCH_DB: f32 = -0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SignalMode {
@@ -146,7 +148,6 @@ impl WeightingMode {
                     return 1.0;
                 }
                 let norm = band_idx as f32 / (band_count - 1) as f32;
-                // Gentle slope from -3 dB at lowest band to +3 dB at highest band
                 let db_offset = -3.0 + norm * 6.0;
                 10.0_f32.powf(db_offset / 20.0)
             }
@@ -214,6 +215,23 @@ fn update_auto_gain_trim(samples: &[f32], current_trim: f32) -> f32 {
     }
 }
 
+fn pick_audio_file_native() -> Option<PathBuf> {
+    let script = r#"
+        set chosenFile to choose file with prompt "Select a WAV or MP3 audio file" of type {"wav", "mp3", "public.audio"}
+        POSIX path of chosenFile
+    "#;
+    let output = Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
 #[derive(Clone)]
 struct DecodedTrack {
     path: PathBuf,
@@ -222,15 +240,15 @@ struct DecodedTrack {
 }
 
 fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
-    let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
+    let file = File::open(path).map_err(|e| format!("Invalid path / cannot open WAV: {e}"))?;
     let mut reader = BufReader::new(file);
 
     let mut riff_header = [0_u8; 12];
     reader
         .read_exact(&mut riff_header)
-        .map_err(|e| format!("Invalid WAV header: {e}"))?;
+        .map_err(|e| format!("Unsupported/corrupt WAV header: {e}"))?;
     if &riff_header[0..4] != b"RIFF" || &riff_header[8..12] != b"WAVE" {
-        return Err("Not a standard RIFF/WAVE file".to_string());
+        return Err("Unsupported WAV container (missing RIFF/WAVE header)".to_string());
     }
 
     let mut audio_format: Option<u16> = None;
@@ -244,7 +262,7 @@ fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
         match reader.read_exact(&mut chunk_hdr) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("Error reading WAV chunk: {e}")),
+            Err(e) => return Err(format!("Corrupt WAV chunk while reading: {e}")),
         }
 
         let chunk_id = &chunk_hdr[0..4];
@@ -253,12 +271,12 @@ fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
 
         if chunk_id == b"fmt " {
             if chunk_size < 16 {
-                return Err("Malformed WAV fmt chunk".to_string());
+                return Err("Unsupported WAV fmt chunk (too short)".to_string());
             }
             let mut fmt_buf = vec![0_u8; chunk_size as usize];
             reader
                 .read_exact(&mut fmt_buf)
-                .map_err(|e| format!("Failed reading fmt chunk: {e}"))?;
+                .map_err(|e| format!("Failed reading WAV fmt chunk: {e}"))?;
             audio_format = Some(u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]));
             channels = Some(u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]));
             sample_rate = Some(u32::from_le_bytes([
@@ -274,7 +292,7 @@ fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
         } else {
             reader
                 .seek(SeekFrom::Current(chunk_size as i64))
-                .map_err(|e| format!("Failed skipping WAV chunk: {e}"))?;
+                .map_err(|e| format!("Failed seeking WAV chunk: {e}"))?;
         }
 
         if chunk_size % 2 == 1 {
@@ -282,13 +300,13 @@ fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
         }
     }
 
-    let fmt_code = audio_format.ok_or_else(|| "Missing WAV fmt chunk".to_string())?;
+    let fmt_code = audio_format.ok_or_else(|| "Unsupported WAV: missing fmt chunk".to_string())?;
     let ch = channels
-        .ok_or_else(|| "Missing WAV channel count".to_string())?
+        .ok_or_else(|| "Unsupported WAV: missing channel count".to_string())?
         .max(1) as usize;
-    let sr = sample_rate.ok_or_else(|| "Missing WAV sample rate".to_string())? as f32;
-    let bps = bits_per_sample.ok_or_else(|| "Missing WAV bit depth".to_string())?;
-    let raw = pcm_data.ok_or_else(|| "Missing WAV data chunk".to_string())?;
+    let sr = sample_rate.ok_or_else(|| "Unsupported WAV: missing sample rate".to_string())? as f32;
+    let bps = bits_per_sample.ok_or_else(|| "Unsupported WAV: missing bit depth".to_string())?;
+    let raw = pcm_data.ok_or_else(|| "Unsupported WAV: missing data chunk".to_string())?;
 
     let mut mono = Vec::new();
     match (fmt_code, bps) {
@@ -384,13 +402,13 @@ fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
         }
         _ => {
             return Err(format!(
-                "Unsupported WAV encoding (format={fmt_code}, bits={bps})."
+                "Unsupported WAV codec/bit-depth (format={fmt_code}, {bps}-bit). Use 8/16/24/32-bit PCM or 32-bit float."
             ));
         }
     }
 
     if mono.is_empty() {
-        return Err("WAV file contains no audio frames".to_string());
+        return Err("WAV file contains no decodable audio frames".to_string());
     }
 
     Ok(DecodedTrack {
@@ -401,9 +419,9 @@ fn decode_wav_mono(path: &Path) -> Result<DecodedTrack, String> {
 }
 
 fn decode_mp3_mono(path: &Path) -> Result<DecodedTrack, String> {
-    let file = File::open(path).map_err(|e| format!("Failed to open MP3 file: {e}"))?;
+    let file = File::open(path).map_err(|e| format!("Invalid path / cannot open MP3: {e}"))?;
     let mut reader = nanomp3::Reader::<_, f32>::new(BufReader::new(file))
-        .map_err(|e| format!("Failed to initialize MP3 decoder: {e:?}"))?;
+        .map_err(|e| format!("Unsupported or invalid MP3 stream: {e:?}"))?;
 
     let channels: usize = match reader.channels() {
         Some(nanomp3::Channels::Mono) => 1,
@@ -417,7 +435,7 @@ fn decode_mp3_mono(path: &Path) -> Result<DecodedTrack, String> {
     loop {
         let read_samples = reader
             .read(&mut chunk)
-            .map_err(|e| format!("Error decoding MP3 stream: {e:?}"))?;
+            .map_err(|e| format!("Unsupported/corrupt MP3 frame data: {e:?}"))?;
         if read_samples == 0 {
             break;
         }
@@ -453,7 +471,10 @@ fn decode_mp3_mono(path: &Path) -> Result<DecodedTrack, String> {
 
 fn load_audio_file_mono(path: &Path) -> Result<DecodedTrack, String> {
     if !path.exists() {
-        return Err(format!("File not found: {}", path.display()));
+        return Err(format!("Invalid path: file not found at {}", path.display()));
+    }
+    if path.is_dir() {
+        return Err(format!("Invalid path: '{}' is a directory, not a file", path.display()));
     }
     let ext = path
         .extension()
@@ -464,8 +485,9 @@ fn load_audio_file_mono(path: &Path) -> Result<DecodedTrack, String> {
     match ext.as_str() {
         "wav" => decode_wav_mono(path),
         "mp3" => decode_mp3_mono(path),
+        "" => Err("Unsupported file: missing extension (expected .wav or .mp3)".to_string()),
         _ => Err(format!(
-            "Unsupported extension '.{ext}'. Drop or enter a .wav or .mp3 file."
+            "Unsupported codec/extension '.{ext}' (supported: .wav, .mp3)"
         )),
     }
 }
@@ -501,11 +523,17 @@ struct SharedState {
     levels: [AtomicU32; MAX_BANDS],
     peaks: [AtomicU32; MAX_BANDS],
     held_peaks: [AtomicU32; MAX_BANDS],
+    clip_latched: [AtomicBool; MAX_BANDS],
+    ref_levels: [AtomicU32; MAX_BANDS],
+    has_ref: AtomicBool,
+    show_ref: AtomicBool,
     hold_peaks: AtomicBool,
     reset_peaks_flag: AtomicBool,
+    clear_band_idx: AtomicUsize,
     running: AtomicBool,
     file_paused: AtomicBool,
     file_loop: AtomicBool,
+    file_finished_no_loop: AtomicBool,
     reload_file_flag: AtomicBool,
     seek_norm_bits: AtomicU32,
     seek_request_flag: AtomicBool,
@@ -538,11 +566,17 @@ impl SharedState {
             levels: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             peaks: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             held_peaks: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            clip_latched: std::array::from_fn(|_| AtomicBool::new(false)),
+            ref_levels: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            has_ref: AtomicBool::new(false),
+            show_ref: AtomicBool::new(true),
             hold_peaks: AtomicBool::new(false),
             reset_peaks_flag: AtomicBool::new(false),
+            clear_band_idx: AtomicUsize::new(usize::MAX),
             running: AtomicBool::new(true),
             file_paused: AtomicBool::new(false),
             file_loop: AtomicBool::new(true),
+            file_finished_no_loop: AtomicBool::new(false),
             reload_file_flag: AtomicBool::new(false),
             seek_norm_bits: AtomicU32::new(0.0_f32.to_bits()),
             seek_request_flag: AtomicBool::new(false),
@@ -553,7 +587,7 @@ impl SharedState {
             file_path: Mutex::new(String::new()),
             input_status: Mutex::new(String::from("Generator ready")),
             file_status: Mutex::new(String::from(
-                "No audio file loaded (drop .wav/.mp3 or enter path)",
+                "No audio file loaded (drop .wav/.mp3, Browse, or enter path)",
             )),
             loaded_track: Mutex::new(None),
             track_tx: Mutex::new(Some(track_tx)),
@@ -663,6 +697,7 @@ impl SharedState {
         if let Ok(mut guard) = self.loaded_track.lock() {
             *guard = Some(track.clone());
         }
+        self.file_finished_no_loop.store(false, Ordering::Relaxed);
         if let Ok(mut tx_guard) = self.track_tx.lock() {
             if let Some(ref mut prod) = *tx_guard {
                 let _ = prod.push(track);
@@ -679,6 +714,7 @@ impl SharedState {
     fn request_seek_norm(&self, norm: f32) {
         self.seek_norm_bits
             .store(norm.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.file_finished_no_loop.store(false, Ordering::Relaxed);
         self.seek_request_flag.store(true, Ordering::Release);
     }
 
@@ -745,52 +781,103 @@ impl SharedState {
     fn reset_held_peaks(&self) {
         for i in 0..MAX_BANDS {
             self.held_peaks[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.clip_latched[i].store(false, Ordering::Relaxed);
         }
         self.reset_peaks_flag.store(true, Ordering::Release);
+    }
+
+    fn reset_single_band(&self, idx: usize) {
+        if idx < MAX_BANDS {
+            self.held_peaks[idx].store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.clip_latched[idx].store(false, Ordering::Relaxed);
+            self.clear_band_idx.store(idx, Ordering::Release);
+        }
+    }
+
+    fn capture_reference(&self, count: usize) {
+        let n = count.min(MAX_BANDS);
+        for i in 0..MAX_BANDS {
+            let val = if i < n {
+                f32::from_bits(self.levels[i].load(Ordering::Relaxed))
+            } else {
+                0.0
+            };
+            self.ref_levels[i].store(val.to_bits(), Ordering::Relaxed);
+        }
+        self.has_ref.store(true, Ordering::Release);
+        self.show_ref.store(true, Ordering::Relaxed);
+    }
+
+    fn load_ref_levels_into(&self, count: usize, out: &mut [f32; MAX_BANDS]) -> bool {
+        if !self.has_ref.load(Ordering::Acquire) || !self.show_ref.load(Ordering::Relaxed) {
+            return false;
+        }
+        let n = count.min(MAX_BANDS);
+        for i in 0..n {
+            out[i] = f32::from_bits(self.ref_levels[i].load(Ordering::Relaxed));
+        }
+        true
     }
 
     fn store_meters(&self, levels: &[f32], peaks: &[f32], dt_sec: f32) {
         let count = levels.len().min(peaks.len()).min(MAX_BANDS);
         let hold_enabled = self.hold_peaks.load(Ordering::Relaxed);
         let reset_requested = self.reset_peaks_flag.swap(false, Ordering::AcqRel);
+        let single_clear = self.clear_band_idx.swap(usize::MAX, Ordering::AcqRel);
         let decay_lin = 10.0_f32.powf(-(self.peak_decay_db_per_sec() * dt_sec.max(0.0)) / 20.0);
 
         for i in 0..MAX_BANDS {
             if i < count {
+                let clear_this = reset_requested || single_clear == i;
                 let lvl = levels[i].max(0.0);
-                let pk = if reset_requested { 0.0 } else { peaks[i].max(0.0) };
+                let pk = if clear_this { 0.0 } else { peaks[i].max(0.0) };
                 self.levels[i].store(lvl.to_bits(), Ordering::Relaxed);
                 self.peaks[i].store(pk.to_bits(), Ordering::Relaxed);
 
-                if reset_requested {
+                if clear_this {
                     self.held_peaks[i].store(pk.to_bits(), Ordering::Relaxed);
-                } else if hold_enabled {
-                    let prev_held = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
-                    let next_held = prev_held.max(pk).max(lvl);
-                    self.held_peaks[i].store(next_held.to_bits(), Ordering::Relaxed);
+                    self.clip_latched[i].store(false, Ordering::Relaxed);
                 } else {
-                    let prev_held = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
-                    let decayed = prev_held * decay_lin;
-                    let next_held = decayed.max(pk).max(lvl);
-                    self.held_peaks[i].store(next_held.to_bits(), Ordering::Relaxed);
+                    let lvl_db = level_to_db_value(lvl, -60.0);
+                    let pk_db = level_to_db_value(pk, -60.0);
+                    if lvl_db >= CLIP_LATCH_DB || pk_db >= CLIP_LATCH_DB {
+                        self.clip_latched[i].store(true, Ordering::Relaxed);
+                    }
+
+                    if hold_enabled {
+                        let prev_held = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
+                        let next_held = prev_held.max(pk).max(lvl);
+                        self.held_peaks[i].store(next_held.to_bits(), Ordering::Relaxed);
+                    } else {
+                        let prev_held = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
+                        let decayed = prev_held * decay_lin;
+                        let next_held = decayed.max(pk).max(lvl);
+                        self.held_peaks[i].store(next_held.to_bits(), Ordering::Relaxed);
+                    }
                 }
             } else {
                 self.levels[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
                 self.peaks[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
                 self.held_peaks[i].store(0.0_f32.to_bits(), Ordering::Relaxed);
+                self.clip_latched[i].store(false, Ordering::Relaxed);
             }
         }
     }
 
-    fn load_meters(&self, count: usize) -> (Vec<f32>, Vec<f32>) {
+    fn load_meters_into(
+        &self,
+        count: usize,
+        levels: &mut [f32; MAX_BANDS],
+        peaks: &mut [f32; MAX_BANDS],
+        clipped: &mut [bool; MAX_BANDS],
+    ) -> usize {
         let n = count.min(MAX_BANDS);
-        let mut levels = Vec::with_capacity(n);
-        let mut peaks = Vec::with_capacity(n);
         for i in 0..n {
-            levels.push(f32::from_bits(self.levels[i].load(Ordering::Relaxed)));
-            peaks.push(f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed)));
+            levels[i] = f32::from_bits(self.levels[i].load(Ordering::Relaxed));
+            peaks[i] = f32::from_bits(self.held_peaks[i].load(Ordering::Relaxed));
+            clipped[i] = self.clip_latched[i].load(Ordering::Relaxed);
         }
-        (levels, peaks)
+        n
     }
 }
 
@@ -948,6 +1035,7 @@ fn try_start_file_playback_stream(
     let cb_state = stream_state.clone();
     let mut current_track: Arc<DecodedTrack> = initial_track;
     let mut pos: f64 = 0.0;
+    let mut finished_reported = false;
 
     let stream = match device.build_output_stream(
         &config,
@@ -955,6 +1043,7 @@ fn try_start_file_playback_stream(
             while let Ok(next_track) = track_rx.pop() {
                 current_track = next_track;
                 pos = 0.0;
+                finished_reported = false;
             }
 
             let track = &current_track;
@@ -967,13 +1056,20 @@ fn try_start_file_playback_stream(
 
             if cb_state.reload_file_flag.swap(false, Ordering::AcqRel) {
                 pos = 0.0;
+                finished_reported = false;
+                cb_state.file_finished_no_loop.store(false, Ordering::Relaxed);
             }
             if let Some(seek_norm) = cb_state.take_seek_request() {
                 pos = (seek_norm as f64) * (len.saturating_sub(1) as f64);
+                finished_reported = false;
             }
 
             let paused = cb_state.file_paused.load(Ordering::Relaxed);
             let should_loop = cb_state.file_loop.load(Ordering::Relaxed);
+            if should_loop {
+                finished_reported = false;
+                cb_state.file_finished_no_loop.store(false, Ordering::Relaxed);
+            }
             let base_gain = cb_state.gain();
             let auto_trim = if cb_state.auto_gain.load(Ordering::Relaxed) {
                 cb_state.auto_gain_trim()
@@ -1009,6 +1105,10 @@ fn try_start_file_playback_stream(
                     pos = 0.0;
                     track.samples[0] * gain
                 } else {
+                    if !finished_reported {
+                        finished_reported = true;
+                        cb_state.file_finished_no_loop.store(true, Ordering::Release);
+                    }
                     0.0
                 };
 
@@ -1026,6 +1126,10 @@ fn try_start_file_playback_stream(
                         pos %= len as f64;
                     } else {
                         pos = len as f64;
+                        if !finished_reported {
+                            finished_reported = true;
+                            cb_state.file_finished_no_loop.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -1081,7 +1185,7 @@ impl StandaloneApp {
         let trimmed = raw_path.trim().trim_matches('\'').trim_matches('"').to_string();
         if trimmed.is_empty() {
             self.state
-                .set_file_status("Drop a .wav/.mp3 file or enter a file path first");
+                .set_file_status("Invalid path: enter a file path, click Browse, or drop a .wav/.mp3");
             return;
         }
         self.state.set_file_path(trimmed.clone());
@@ -1151,11 +1255,11 @@ impl StandaloneApp {
         );
     }
 
-    fn db_ticks_for_floor(min_db: f32) -> Vec<f32> {
+    fn db_ticks_for_floor(min_db: f32) -> ([f32; 6], usize) {
         if min_db <= -55.0 {
-            vec![0.0, -12.0, -24.0, -36.0, -48.0, -60.0]
+            ([0.0, -12.0, -24.0, -36.0, -48.0, -60.0], 6)
         } else {
-            vec![0.0, -12.0, -24.0, -36.0, -48.0]
+            ([0.0, -12.0, -24.0, -36.0, -48.0, -60.0], 5)
         }
     }
 
@@ -1165,6 +1269,8 @@ impl StandaloneApp {
         labels: &[&str],
         levels: &[f32],
         peaks: &[f32],
+        clipped: &[bool],
+        ref_levels: Option<&[f32]>,
         avail: egui::Vec2,
         min_db: f32,
         compact: bool,
@@ -1182,7 +1288,8 @@ impl StandaloneApp {
         let col_width = ((grid_area_width - total_gaps) / n as f32).max(min_col_w);
         let meter_height = (avail.y - top_margin - bottom_margin - label_row_height).max(64.0);
 
-        let db_ticks = Self::db_ticks_for_floor(min_db);
+        let (all_ticks, tick_len) = Self::db_ticks_for_floor(min_db);
+        let db_ticks = &all_ticks[..tick_len];
         let seg_count = if compact { 18_usize } else { 24_usize };
         let seg_gap = 2.5_f32;
 
@@ -1200,7 +1307,7 @@ impl StandaloneApp {
             let meter_top_y = scale_rect.min.y + top_margin;
             let meter_bottom_y = meter_top_y + meter_height;
 
-            for &db in &db_ticks {
+            for &db in db_ticks {
                 let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                 let raw_y = meter_bottom_y - meter_height * norm;
                 let clamped_y = raw_y.clamp(meter_top_y + 6.0, meter_bottom_y - 6.0);
@@ -1227,7 +1334,7 @@ impl StandaloneApp {
                     .interact(rect, ui.id().with(("vbar", i)), egui::Sense::click())
                     .clicked()
                 {
-                    self.state.reset_held_peaks();
+                    self.state.reset_single_band(i);
                 }
 
                 let painter = ui.painter();
@@ -1240,7 +1347,8 @@ impl StandaloneApp {
                         .clamp(0.0, 1.0);
                 let db_val = level_to_db_value(level, min_db);
                 let peak_db_val = level_to_db_value(peaks[i], min_db);
-                let is_clip = db_val >= -2.0 || peak_db_val >= -1.0;
+                let is_latched_clip = clipped.get(i).copied().unwrap_or(false);
+                let is_clip = is_latched_clip || db_val >= -2.0 || peak_db_val >= -1.0;
 
                 let total_seg_gaps = seg_gap * (seg_count.saturating_sub(1)) as f32;
                 let seg_h = ((meter_height - 4.0 - total_seg_gaps) / seg_count as f32).max(2.0);
@@ -1269,6 +1377,34 @@ impl StandaloneApp {
                     }
                 }
 
+                if let Some(refs) = ref_levels {
+                    if let Some(&r_lvl) = refs.get(i) {
+                        let norm_ref =
+                            SpectrumAnalyzer::level_to_norm_db(r_lvl, min_db, MAX_DB_CEILING)
+                                .clamp(0.0, 1.0);
+                        if norm_ref > 0.004 {
+                            let ry = rect.max.y - 2.0 - norm_ref * (meter_height - 4.0);
+                            let ref_rect = egui::Rect::from_min_max(
+                                egui::pos2(rect.min.x + 1.0, (ry - 2.0).max(rect.min.y + 1.0)),
+                                egui::pos2(rect.max.x - 1.0, (ry + 2.0).min(rect.max.y - 1.0)),
+                            );
+                            painter.rect_filled(
+                                ref_rect,
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 210, 255, 130),
+                            );
+                            painter.rect_stroke(
+                                ref_rect,
+                                1.0,
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgba_unmultiplied(180, 235, 255, 210),
+                                ),
+                            );
+                        }
+                    }
+                }
+
                 let peak_y = if norm_peak > 0.005 {
                     let py = rect.max.y - 2.0 - norm_peak * (meter_height - 4.0);
                     let peak_top = (py - 3.5).max(rect.min.y + 1.0);
@@ -1276,7 +1412,7 @@ impl StandaloneApp {
                         egui::pos2(rect.min.x + 1.5, peak_top),
                         egui::pos2(rect.max.x - 1.5, py.max(peak_top + 2.0)),
                     );
-                    let peak_color = if peak_db_val >= -2.0 {
+                    let peak_color = if peak_db_val >= -2.0 || is_latched_clip {
                         egui::Color32::from_rgb(255, 90, 60)
                     } else if hold_active {
                         egui::Color32::from_rgb(100, 220, 255)
@@ -1289,7 +1425,7 @@ impl StandaloneApp {
                     None
                 };
 
-                for &db in &db_ticks {
+                for &db in db_ticks {
                     let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                     let y = rect.max.y - 2.0 - norm * (meter_height - 4.0);
                     let line_color = if db >= -2.0 {
@@ -1303,12 +1439,36 @@ impl StandaloneApp {
                     );
                 }
 
-                let border_color = if is_clip {
+                let border_color = if is_latched_clip {
+                    egui::Color32::from_rgb(255, 65, 50)
+                } else if is_clip {
                     egui::Color32::from_rgb(255, 90, 65)
                 } else {
                     egui::Color32::from_rgb(80, 84, 92)
                 };
-                painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, border_color));
+                painter.rect_stroke(
+                    rect,
+                    3.0,
+                    egui::Stroke::new(
+                        if is_latched_clip { 1.6_f32 } else { 1.0_f32 },
+                        border_color,
+                    ),
+                );
+
+                if is_latched_clip {
+                    let badge_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x + 2.0, rect.min.y + 2.0),
+                        egui::pos2(rect.max.x - 2.0, (rect.min.y + 15.0).min(rect.max.y - 2.0)),
+                    );
+                    painter.rect_filled(badge_rect, 2.0, egui::Color32::from_rgb(220, 35, 30));
+                    painter.text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "CLIP",
+                        egui::FontId::monospace(8.5),
+                        egui::Color32::WHITE,
+                    );
+                }
 
                 let shown_val = if hold_active { peaks[i] } else { level };
                 let db_text = level_to_db_string(shown_val, min_db);
@@ -1318,6 +1478,11 @@ impl StandaloneApp {
                     10.0
                 } else {
                     8.5
+                };
+                let min_label_y = if is_latched_clip {
+                    rect.min.y + 22.0
+                } else {
+                    rect.min.y + 11.0
                 };
                 let bottom_pinned_y = rect.max.y - 12.0;
                 let active_top_y = rect.max.y
@@ -1331,11 +1496,11 @@ impl StandaloneApp {
                 };
                 if let Some(ptop) = peak_y {
                     let above_peak_y = ptop - font_size * 0.75 - 2.0;
-                    if above_peak_y >= rect.min.y + 11.0 {
+                    if above_peak_y >= min_label_y {
                         target_y = target_y.min(above_peak_y);
                     }
                 }
-                let clamped_y = target_y.clamp(rect.min.y + 11.0, bottom_pinned_y);
+                let clamped_y = target_y.clamp(min_label_y, bottom_pinned_y.max(min_label_y));
                 let text_color = if is_clip {
                     egui::Color32::from_rgb(255, 235, 130)
                 } else if hold_active {
@@ -1370,6 +1535,8 @@ impl StandaloneApp {
         labels: &[&str],
         levels: &[f32],
         peaks: &[f32],
+        clipped: &[bool],
+        ref_levels: Option<&[f32]>,
         avail: egui::Vec2,
         min_db: f32,
         compact: bool,
@@ -1390,8 +1557,9 @@ impl StandaloneApp {
         let bar_area_width =
             (avail.x - band_label_width - db_readout_width - right_pad - 12.0).max(80.0);
 
-        let mut db_ticks = Self::db_ticks_for_floor(min_db);
-        db_ticks.reverse(); // ascending from min_db to 0.0 for left-to-right axis
+        let (mut all_ticks, tick_len) = Self::db_ticks_for_floor(min_db);
+        all_ticks[..tick_len].reverse();
+        let db_ticks = &all_ticks[..tick_len];
         let seg_count = if compact { 24_usize } else { 32_usize };
         let seg_gap = 2.5_f32;
 
@@ -1404,7 +1572,7 @@ impl StandaloneApp {
 
         {
             let painter = ui.painter();
-            for &db in &db_ticks {
+            for &db in db_ticks {
                 let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                 let raw_x = bars_x0 + 2.0 + norm * (bar_area_width - 4.0);
                 let clamped_x = raw_x.clamp(bars_x0 + 18.0, bars_x1 - 14.0);
@@ -1431,7 +1599,7 @@ impl StandaloneApp {
                 .interact(rect, ui.id().with(("hbar", i)), egui::Sense::click())
                 .clicked()
             {
-                self.state.reset_held_peaks();
+                self.state.reset_single_band(i);
             }
 
             let painter = ui.painter();
@@ -1452,7 +1620,8 @@ impl StandaloneApp {
                     .clamp(0.0, 1.0);
             let db_val = level_to_db_value(level, min_db);
             let peak_db_val = level_to_db_value(peaks[i], min_db);
-            let is_clip = db_val >= -2.0 || peak_db_val >= -1.0;
+            let is_latched_clip = clipped.get(i).copied().unwrap_or(false);
+            let is_clip = is_latched_clip || db_val >= -2.0 || peak_db_val >= -1.0;
 
             let total_seg_gaps = seg_gap * (seg_count.saturating_sub(1)) as f32;
             let seg_w = ((bar_area_width - 4.0 - total_seg_gaps) / seg_count as f32).max(2.0);
@@ -1480,6 +1649,34 @@ impl StandaloneApp {
                 }
             }
 
+            if let Some(refs) = ref_levels {
+                if let Some(&r_lvl) = refs.get(i) {
+                    let norm_ref =
+                        SpectrumAnalyzer::level_to_norm_db(r_lvl, min_db, MAX_DB_CEILING)
+                            .clamp(0.0, 1.0);
+                    if norm_ref > 0.004 {
+                        let rx = rect.min.x + 2.0 + norm_ref * (bar_area_width - 4.0);
+                        let ref_rect = egui::Rect::from_min_max(
+                            egui::pos2((rx - 2.0).max(rect.min.x + 1.0), rect.min.y + 1.0),
+                            egui::pos2((rx + 2.0).min(rect.max.x - 1.0), rect.max.y - 1.0),
+                        );
+                        painter.rect_filled(
+                            ref_rect,
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(120, 210, 255, 130),
+                        );
+                        painter.rect_stroke(
+                            ref_rect,
+                            1.0,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(180, 235, 255, 210),
+                            ),
+                        );
+                    }
+                }
+            }
+
             if norm_peak > 0.005 {
                 let peak_x = rect.min.x + 2.0 + norm_peak * (bar_area_width - 4.0);
                 let peak_left = (peak_x - 3.5).max(rect.min.x + 1.0);
@@ -1487,7 +1684,7 @@ impl StandaloneApp {
                     egui::pos2(peak_left, rect.min.y + 1.5),
                     egui::pos2(peak_x.max(peak_left + 2.0), rect.max.y - 1.5),
                 );
-                let peak_color = if peak_db_val >= -2.0 {
+                let peak_color = if peak_db_val >= -2.0 || is_latched_clip {
                     egui::Color32::from_rgb(255, 90, 60)
                 } else if hold_active {
                     egui::Color32::from_rgb(100, 220, 255)
@@ -1497,7 +1694,7 @@ impl StandaloneApp {
                 painter.rect_filled(peak_rect, 1.0, peak_color);
             }
 
-            for &db in &db_ticks {
+            for &db in db_ticks {
                 let norm = ((db - min_db) / span_db).clamp(0.0, 1.0);
                 let x = rect.min.x + 2.0 + norm * (bar_area_width - 4.0);
                 let line_color = if db >= -2.0 {
@@ -1511,12 +1708,21 @@ impl StandaloneApp {
                 );
             }
 
-            let border_color = if is_clip {
+            let border_color = if is_latched_clip {
+                egui::Color32::from_rgb(255, 65, 50)
+            } else if is_clip {
                 egui::Color32::from_rgb(255, 90, 65)
-            } else {
+                } else {
                 egui::Color32::from_rgb(80, 84, 92)
             };
-            painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, border_color));
+            painter.rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(
+                    if is_latched_clip { 1.6_f32 } else { 1.0_f32 },
+                    border_color,
+                ),
+            );
 
             let shown_val = if hold_active { peaks[i] } else { level };
             let db_text = level_to_db_string(shown_val, min_db);
@@ -1544,12 +1750,21 @@ impl StandaloneApp {
                 text_color,
             );
 
+            let readout_text = if is_latched_clip {
+                format!("{db_text} CLIP")
+            } else {
+                db_text
+            };
             painter.text(
                 egui::pos2(readout_center_x, rect.center().y),
                 egui::Align2::CENTER_CENTER,
-                &db_text,
-                egui::FontId::monospace(10.5),
-                text_color,
+                &readout_text,
+                egui::FontId::monospace(10.0),
+                if is_latched_clip {
+                    egui::Color32::from_rgb(255, 95, 75)
+                } else {
+                    text_color
+                },
             );
         }
 
@@ -1563,12 +1778,14 @@ impl StandaloneApp {
 
 impl eframe::App for StandaloneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(16));
         self.handle_dropped_files(ctx);
 
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let pointer_moving = ctx.input(|i| i.pointer.is_moving() || i.pointer.any_down());
         let compact = self.state.compact_ui.load(Ordering::Relaxed);
         let min_db = self.state.db_floor().min_db();
+        let band_count = self.state.band_count();
+        let current_mode = self.state.mode();
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.spacing_mut().item_spacing = if compact {
@@ -1596,7 +1813,6 @@ impl eframe::App for StandaloneApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(egui::RichText::new("Source:").strong());
-                let current_mode = self.state.mode();
                 for mode in [
                     SignalMode::Off,
                     SignalMode::Hz60,
@@ -1652,7 +1868,7 @@ impl eframe::App for StandaloneApp {
                 }
             });
 
-            if self.state.mode() == SignalMode::AudioFile {
+            if current_mode == SignalMode::AudioFile {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label("Audio Path:");
@@ -1660,10 +1876,16 @@ impl eframe::App for StandaloneApp {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut path_buf)
                             .desired_width(240.0)
-                            .hint_text("Drop .wav/.mp3 or enter path"),
+                            .hint_text("Drop .wav/.mp3, Browse, or enter path"),
                     );
                     if response.changed() {
                         self.state.set_file_path(path_buf);
+                    }
+                    if ui.button("Browse...").clicked() {
+                        if let Some(picked) = pick_audio_file_native() {
+                            let picked_str = picked.to_string_lossy().to_string();
+                            self.load_path_and_play(&picked_str);
+                        }
                     }
                     if ui.button("Load & Play").clicked()
                         || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -1677,6 +1899,9 @@ impl eframe::App for StandaloneApp {
                     if ui.button("Restart").clicked() {
                         self.state.reload_file_flag.store(true, Ordering::Release);
                         self.state.file_paused.store(false, Ordering::Relaxed);
+                        self.state
+                            .file_finished_no_loop
+                            .store(false, Ordering::Relaxed);
                     }
                     let mut looping = self.state.file_loop.load(Ordering::Relaxed);
                     if ui.checkbox(&mut looping, "Loop").changed() {
@@ -1785,6 +2010,22 @@ impl eframe::App for StandaloneApp {
                 ui.separator();
                 ui.add_space(4.0);
 
+                if ui.button("Capture Ref").clicked() {
+                    self.state.capture_reference(band_count.len());
+                }
+                let has_ref = self.state.has_ref.load(Ordering::Acquire);
+                let mut show_ref = self.state.show_ref.load(Ordering::Relaxed);
+                if ui
+                    .add_enabled(has_ref, egui::Checkbox::new(&mut show_ref, "Show Ref"))
+                    .changed()
+                {
+                    self.state.show_ref.store(show_ref, Ordering::Relaxed);
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
                 let mut auto_gain = self.state.auto_gain.load(Ordering::Relaxed);
                 let trim_val = self.state.auto_gain_trim();
                 let auto_label = if auto_gain {
@@ -1880,11 +2121,17 @@ impl eframe::App for StandaloneApp {
                 });
             }
 
-            let status_text = match self.state.mode() {
+            let status_text = match current_mode {
                 SignalMode::LiveInput => self.state.status(),
-                SignalMode::AudioFile => self.state.file_status(),
+                SignalMode::AudioFile => {
+                    if self.state.file_finished_no_loop.load(Ordering::Acquire) {
+                        format!("{} — Finished (Loop off)", self.state.file_status())
+                    } else {
+                        self.state.file_status()
+                    }
+                }
                 mode => format!(
-                    "Mode: {} | Drop a .wav or .mp3 file anywhere to load (click any meter to reset peaks)",
+                    "Mode: {} | Drop a .wav or .mp3 file anywhere to load (click any meter to reset band peaks/clip)",
                     mode.label()
                 ),
             };
@@ -1901,7 +2148,6 @@ impl eframe::App for StandaloneApp {
 
             ui.separator();
 
-            let band_count = self.state.band_count();
             let labels: &[&str] = match band_count {
                 BandCount::Five => &["Bass", "Low-Mid", "Mid", "High-Mid", "High"],
                 BandCount::Eight => &[
@@ -1911,15 +2157,58 @@ impl eframe::App for StandaloneApp {
                     "30", "60", "120", "250", "500", "1k", "2k", "4k", "6k", "8k", "12k", "16k",
                 ],
             };
-            let (levels, peaks) = self.state.load_meters(band_count.len());
+            let mut levels = [0.0_f32; MAX_BANDS];
+            let mut peaks = [0.0_f32; MAX_BANDS];
+            let mut clipped = [false; MAX_BANDS];
+            let active_n = self.state.load_meters_into(
+                band_count.len(),
+                &mut levels,
+                &mut peaks,
+                &mut clipped,
+            );
+            let mut ref_buf = [0.0_f32; MAX_BANDS];
+            let has_active_ref = self.state.load_ref_levels_into(active_n, &mut ref_buf);
+            let ref_slice = if has_active_ref {
+                Some(&ref_buf[..active_n])
+            } else {
+                None
+            };
             let avail = ui.available_size();
+
+            let mut any_non_zero = false;
+            for i in 0..active_n {
+                if levels[i] > 1e-6 || peaks[i] > 1e-6 {
+                    any_non_zero = true;
+                    break;
+                }
+            }
 
             match self.state.orientation() {
                 MeterOrientation::Vertical => {
-                    self.draw_vertical_bars(ui, labels, &levels, &peaks, avail, min_db, compact);
+                    self.draw_vertical_bars(
+                        ui,
+                        labels,
+                        &levels[..active_n],
+                        &peaks[..active_n],
+                        &clipped[..active_n],
+                        ref_slice,
+                        avail,
+                        min_db,
+                        compact,
+                    );
                 }
                 MeterOrientation::Horizontal => {
-                    self.draw_horizontal_bars(ui, labels, &levels, &peaks, avail, min_db, compact);
+                    self.draw_horizontal_bars(
+                        ui,
+                        labels,
+                        &levels[..active_n],
+                        &peaks[..active_n],
+                        &clipped[..active_n],
+                        ref_slice,
+                        avail,
+                        min_db,
+                        compact,
+                    );
                 }
             }
 
@@ -1944,6 +2233,13 @@ impl eframe::App for StandaloneApp {
                     egui::Color32::WHITE,
                 );
             }
+
+            let repaint_delay = if current_mode == SignalMode::Off && !any_non_zero && !pointer_moving && !is_hovering_files {
+                Duration::from_millis(60)
+            } else {
+                Duration::from_millis(16)
+            };
+            ctx.request_repaint_after(repaint_delay);
         });
     }
 }
@@ -1980,22 +2276,24 @@ fn main() -> eframe::Result {
         let mut rng_state = 0x1234_5678_u32;
 
         while dsp_state.running.load(Ordering::Relaxed) {
-            let tick_dt = 0.012_f32;
+            let tick_dt = 0.014_f32;
             let mode = dsp_state.mode();
             let desired_bands = dsp_state.band_count();
             let weighting = dsp_state.weighting();
             let auto_gain_enabled = dsp_state.auto_gain.load(Ordering::Relaxed);
             let mut trim = dsp_state.auto_gain_trim();
-            if !auto_gain_enabled && (trim - 1.0).abs() > 0.001 {
-                trim += (1.0 - trim) * 0.15;
+            if !auto_gain_enabled && (trim - 1.0_f32).abs() > 0.001_f32 {
+                trim += (1.0_f32 - trim) * 0.15_f32;
                 dsp_state.set_auto_gain_trim(trim);
             }
-            let effective_gain = dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0 };
+            let effective_gain = dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0_f32 };
 
             if desired_bands != active_bands {
                 active_bands = desired_bands;
                 analyzer.set_band_count(active_sr, active_bands);
             }
+
+            let mut skip_off_analysis = false;
 
             match mode {
                 SignalMode::LiveInput => {
@@ -2024,7 +2322,7 @@ fn main() -> eframe::Result {
                             dsp_state.set_auto_gain_trim(trim);
                         }
                         let gain_now =
-                            dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0 };
+                            dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0_f32 };
                         for s in &mut block[..popped] {
                             *s *= gain_now;
                         }
@@ -2084,9 +2382,15 @@ fn main() -> eframe::Result {
                             if last_offline_path.as_ref() != Some(&track_arc.path) {
                                 last_offline_path = Some(track_arc.path.clone());
                                 offline_file_pos = 0;
+                                dsp_state
+                                    .file_finished_no_loop
+                                    .store(false, Ordering::Relaxed);
                             }
                             if dsp_state.reload_file_flag.swap(false, Ordering::AcqRel) {
                                 offline_file_pos = 0;
+                                dsp_state
+                                    .file_finished_no_loop
+                                    .store(false, Ordering::Relaxed);
                             }
                             let paused = dsp_state.file_paused.load(Ordering::Relaxed);
                             let should_loop = dsp_state.file_loop.load(Ordering::Relaxed);
@@ -2103,6 +2407,9 @@ fn main() -> eframe::Result {
                                         *sample = track_arc.samples[offline_file_pos];
                                         offline_file_pos += 1;
                                     } else {
+                                        dsp_state
+                                            .file_finished_no_loop
+                                            .store(true, Ordering::Release);
                                         *sample = 0.0;
                                     }
                                 }
@@ -2111,13 +2418,29 @@ fn main() -> eframe::Result {
                                     dsp_state.set_auto_gain_trim(trim);
                                 }
                                 let gain_now =
-                                    dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0 };
+                                    dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0_f32 };
                                 for sample in &mut block {
                                     *sample *= gain_now;
                                 }
                             }
                             analyzer.process_block(&block);
                         }
+                    } else {
+                        block.fill(0.0);
+                        analyzer.process_block(&block);
+                    }
+                }
+                SignalMode::Off => {
+                    if live_stream.is_some() {
+                        live_stream = None;
+                    }
+                    if file_runner.is_some() {
+                        file_runner = None;
+                    }
+                    let residual = smoothed_levels.iter().copied().sum::<f32>()
+                        + smoothed_peaks.iter().copied().sum::<f32>();
+                    if residual <= 1e-6 {
+                        skip_off_analysis = true;
                     } else {
                         block.fill(0.0);
                         analyzer.process_block(&block);
@@ -2159,7 +2482,7 @@ fn main() -> eframe::Result {
                         *sample = raw * effective_gain;
                     }
 
-                    if auto_gain_enabled && mode != SignalMode::Off {
+                    if auto_gain_enabled {
                         trim = update_auto_gain_trim(&block, trim);
                         dsp_state.set_auto_gain_trim(trim);
                     }
@@ -2168,32 +2491,36 @@ fn main() -> eframe::Result {
                 }
             }
 
-            let count = analyzer.levels.len().min(analyzer.peaks.len()).min(MAX_BANDS);
-            let attack_sec = (dsp_state.attack_ms() / 1000.0).max(0.001);
-            let release_sec = (dsp_state.release_ms() / 1000.0).max(0.01);
-            let alpha_attack = 1.0 - (-tick_dt / attack_sec).exp();
-            let alpha_release = 1.0 - (-tick_dt / release_sec).exp();
+            if !skip_off_analysis {
+                let count = analyzer.levels.len().min(analyzer.peaks.len()).min(MAX_BANDS);
+                let attack_sec = (dsp_state.attack_ms() / 1000.0).max(0.001);
+                let release_sec = (dsp_state.release_ms() / 1000.0).max(0.01);
+                let alpha_attack = 1.0 - (-tick_dt / attack_sec).exp();
+                let alpha_release = 1.0 - (-tick_dt / release_sec).exp();
 
-            let mut out_levels = [0.0_f32; MAX_BANDS];
-            let mut out_peaks = [0.0_f32; MAX_BANDS];
-            for i in 0..count {
-                let w = weighting.band_gain_linear(i, count);
-                let target_lvl = (analyzer.levels[i] * w).max(0.0);
-                let coeff = if target_lvl >= smoothed_levels[i] {
-                    alpha_attack
-                } else {
-                    alpha_release
-                };
-                smoothed_levels[i] += (target_lvl - smoothed_levels[i]) * coeff;
+                let mut out_levels = [0.0_f32; MAX_BANDS];
+                let mut out_peaks = [0.0_f32; MAX_BANDS];
+                for i in 0..count {
+                    let w = weighting.band_gain_linear(i, count);
+                    let target_lvl = (analyzer.levels[i] * w).max(0.0);
+                    let coeff = if target_lvl >= smoothed_levels[i] {
+                        alpha_attack
+                    } else {
+                        alpha_release
+                    };
+                    smoothed_levels[i] += (target_lvl - smoothed_levels[i]) * coeff;
 
-                let target_pk = (analyzer.peaks[i] * w).max(smoothed_levels[i]);
-                smoothed_peaks[i] = smoothed_peaks[i].max(target_pk);
-                out_levels[i] = smoothed_levels[i];
-                out_peaks[i] = smoothed_peaks[i];
+                    let target_pk = (analyzer.peaks[i] * w).max(smoothed_levels[i]);
+                    smoothed_peaks[i] = smoothed_peaks[i].max(target_pk);
+                    out_levels[i] = smoothed_levels[i];
+                    out_peaks[i] = smoothed_peaks[i];
+                }
+
+                dsp_state.store_meters(&out_levels[..count], &out_peaks[..count], tick_dt);
             }
 
-            dsp_state.store_meters(&out_levels[..count], &out_peaks[..count], tick_dt);
-            thread::sleep(Duration::from_millis(12));
+            let sleep_ms = if skip_off_analysis { 25 } else { 14 };
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
 

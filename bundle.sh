@@ -7,6 +7,21 @@ BUNDLE_DIR="target/release/$APP_NAME.app"
 PLIST_SRC="apps/kitt-visualizer/Info.plist"
 ICONSET_SRC="build/BandScope.iconset"
 ICNS_OUT="$BUNDLE_DIR/Contents/Resources/$APP_NAME.icns"
+ZIP_OUT="BandScope-macOS.zip"
+MAKE_RELEASE_ZIP=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --release-zip)
+            MAKE_RELEASE_ZIP=1
+            ;;
+        *)
+            echo "Unknown option: $arg"
+            echo "Usage: ./bundle.sh [--release-zip]"
+            exit 1
+            ;;
+    esac
+done
 
 echo "Building Release ($BIN_NAME)..."
 cargo build --release --bin "$BIN_NAME"
@@ -55,5 +70,17 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 echo "Bundle created at: $BUNDLE_DIR"
+
+if [ "$MAKE_RELEASE_ZIP" -eq 1 ]; then
+    STAGE_DIR="$(mktemp -d)"
+    trap 'rm -rf "$STAGE_DIR"' EXIT
+    cp -R "$BUNDLE_DIR" "$STAGE_DIR/$APP_NAME.app"
+    find "$STAGE_DIR" -name '.DS_Store' -o -name '._*' -delete
+    rm -f "$ZIP_OUT"
+    ditto -c -k --sequesterRsrc --keepParent "$STAGE_DIR/$APP_NAME.app" "$ZIP_OUT"
+    ABS_ZIP_PATH="$(cd "$(dirname "$ZIP_OUT")" && pwd)/$(basename "$ZIP_OUT")"
+    echo "Release zip created at: $ABS_ZIP_PATH"
+fi
+
 echo "Opening..."
 open "$BUNDLE_DIR"
