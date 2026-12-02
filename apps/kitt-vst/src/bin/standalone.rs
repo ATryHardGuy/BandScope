@@ -200,6 +200,20 @@ fn segment_color(frac: f32, is_clip_zone: bool) -> egui::Color32 {
     }
 }
 
+fn update_auto_gain_trim(samples: &[f32], current_trim: f32) -> f32 {
+    if samples.is_empty() {
+        return current_trim;
+    }
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    if rms > 1e-4 {
+        let target_rms = 0.12_f32;
+        let desired_trim = (target_rms / rms).clamp(0.25, 6.0);
+        current_trim + (desired_trim - current_trim) * 0.08
+    } else {
+        current_trim
+    }
+}
+
 #[derive(Clone)]
 struct DecodedTrack {
     path: PathBuf,
@@ -656,11 +670,7 @@ impl SharedState {
         }
     }
 
-    fn take_track_tx(&self) -> Option<Producer<Arc<DecodedTrack>>> {
-        self.track_tx.lock().ok().and_then(|mut g| g.take())
-    }
-
-    fn restore_track_tx(&self, prod: Producer<Arc<DecodedTrack>>) {
+    fn set_track_tx(&self, prod: Producer<Arc<DecodedTrack>>) {
         if let Ok(mut g) = self.track_tx.lock() {
             *g = Some(prod);
         }
@@ -964,7 +974,13 @@ fn try_start_file_playback_stream(
 
             let paused = cb_state.file_paused.load(Ordering::Relaxed);
             let should_loop = cb_state.file_loop.load(Ordering::Relaxed);
-            let gain = cb_state.gain();
+            let base_gain = cb_state.gain();
+            let auto_trim = if cb_state.auto_gain.load(Ordering::Relaxed) {
+                cb_state.auto_gain_trim()
+            } else {
+                1.0
+            };
+            let gain = base_gain * auto_trim;
             let step = if out_sr > 1.0 {
                 (track.sample_rate / out_sr) as f64
             } else {
@@ -1162,7 +1178,8 @@ impl StandaloneApp {
         let label_row_height = if compact { 20.0_f32 } else { 24.0_f32 };
         let grid_area_width = (avail.x - scale_axis_width - 10.0).max(60.0);
         let total_gaps = gap * (n.saturating_sub(1)) as f32;
-        let col_width = ((grid_area_width - total_gaps) / n as f32).max(18.0);
+        let min_col_w = if n == 8 { 28.0_f32 } else { 18.0_f32 };
+        let col_width = ((grid_area_width - total_gaps) / n as f32).max(min_col_w);
         let meter_height = (avail.y - top_margin - bottom_margin - label_row_height).max(64.0);
 
         let db_ticks = Self::db_ticks_for_floor(min_db);
@@ -1334,11 +1351,13 @@ impl StandaloneApp {
                     text_color,
                 );
 
+                let lbl = labels[i];
+                let lbl_font_size = if lbl.len() > 7 { 9.5 } else { 11.0 };
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y + label_row_height * 0.5),
                     egui::Align2::CENTER_CENTER,
-                    labels[i],
-                    egui::FontId::proportional(11.0),
+                    lbl,
+                    egui::FontId::proportional(lbl_font_size),
                     egui::Color32::from_rgb(205, 208, 214),
                 );
             }
@@ -1767,15 +1786,22 @@ impl eframe::App for StandaloneApp {
                 ui.add_space(4.0);
 
                 let mut auto_gain = self.state.auto_gain.load(Ordering::Relaxed);
-                if ui.checkbox(&mut auto_gain, "Auto-Gain").changed() {
+                let trim_val = self.state.auto_gain_trim();
+                let auto_label = if auto_gain {
+                    format!("Auto-Gain ({trim_val:.2}x)")
+                } else {
+                    String::from("Auto-Gain")
+                };
+                if ui.checkbox(&mut auto_gain, auto_label).changed() {
                     self.state.auto_gain.store(auto_gain, Ordering::Relaxed);
                 }
 
                 let mut gain = self.state.gain();
+                let gain_label = if auto_gain { "Base Gain" } else { "Gain" };
                 if ui
                     .add(
                         egui::Slider::new(&mut gain, 0.0..=2.0)
-                            .text("Gain")
+                            .text(gain_label)
                             .clamping(egui::SliderClamping::Always),
                     )
                     .changed()
@@ -1864,11 +1890,11 @@ impl eframe::App for StandaloneApp {
             };
             ui.add_space(2.0);
             ui.add_sized(
-                [ui.available_width(), if compact { 18.0 } else { 24.0 }],
+                [ui.available_width(), if compact { 20.0 } else { 26.0 }],
                 egui::Label::new(
                     egui::RichText::new(status_text)
                         .small()
-                        .color(egui::Color32::from_rgb(165, 170, 180)),
+                        .color(egui::Color32::from_rgb(195, 200, 210)),
                 )
                 .truncate(),
             );
@@ -1879,7 +1905,7 @@ impl eframe::App for StandaloneApp {
             let labels: &[&str] = match band_count {
                 BandCount::Five => &["Bass", "Low-Mid", "Mid", "High-Mid", "High"],
                 BandCount::Eight => &[
-                    "Sub", "Bass", "Low-Mid", "Low", "Mid", "High-Mid", "Pres", "Air",
+                    "Sub", "Bass", "Low", "Low-Mid", "Mid", "High-Mid", "Presence", "Air",
                 ],
                 BandCount::Twelve => &[
                     "30", "60", "120", "250", "500", "1k", "2k", "4k", "6k", "8k", "12k", "16k",
@@ -1931,14 +1957,12 @@ impl Drop for StandaloneApp {
 fn main() -> eframe::Result {
     let default_sr = 44100.0_f32;
     let block_size = 512_usize;
-    let (track_tx, track_rx) = RingBuffer::<Arc<DecodedTrack>>::new(8);
+    let (track_tx, _initial_track_rx) = RingBuffer::<Arc<DecodedTrack>>::new(8);
     let state = Arc::new(SharedState::new(track_tx));
     let dsp_state = state.clone();
     let (live_prod, mut live_cons) = RingBuffer::<f32>::new(LIVE_RING_CAPACITY);
     let mut live_prod_slot = Some(live_prod);
-    let (file_prod, mut file_cons) = RingBuffer::<f32>::new(FILE_RING_CAPACITY);
-    let mut file_prod_slot = Some(file_prod);
-    let mut track_rx_slot = Some(track_rx);
+    let (_, mut file_cons) = RingBuffer::<f32>::new(FILE_RING_CAPACITY);
     let initial_devices = list_input_devices();
 
     let dsp_thread = thread::spawn(move || {
@@ -1962,6 +1986,10 @@ fn main() -> eframe::Result {
             let weighting = dsp_state.weighting();
             let auto_gain_enabled = dsp_state.auto_gain.load(Ordering::Relaxed);
             let mut trim = dsp_state.auto_gain_trim();
+            if !auto_gain_enabled && (trim - 1.0).abs() > 0.001 {
+                trim += (1.0 - trim) * 0.15;
+                dsp_state.set_auto_gain_trim(trim);
+            }
             let effective_gain = dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0 };
 
             if desired_bands != active_bands {
@@ -1992,21 +2020,13 @@ fn main() -> eframe::Result {
                     let popped = pop_live_block_lockfree(&mut live_cons, &mut block);
                     if popped > 0 {
                         if auto_gain_enabled {
-                            let rms = (block[..popped]
-                                .iter()
-                                .map(|s| s * s)
-                                .sum::<f32>()
-                                / popped as f32)
-                                .sqrt();
-                            if rms > 1e-4 {
-                                let target_rms = 0.12_f32;
-                                let desired_trim = (target_rms / rms).clamp(0.25, 6.0);
-                                trim += (desired_trim - trim) * 0.08;
-                                dsp_state.set_auto_gain_trim(trim);
-                            }
+                            trim = update_auto_gain_trim(&block[..popped], trim);
+                            dsp_state.set_auto_gain_trim(trim);
                         }
+                        let gain_now =
+                            dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0 };
                         for s in &mut block[..popped] {
-                            *s *= effective_gain;
+                            *s *= gain_now;
                         }
                         analyzer.process_block(&block[..popped]);
                     } else {
@@ -2028,18 +2048,16 @@ fn main() -> eframe::Result {
                     if let Some(track_arc) = loaded_arc {
                         let track_sr = track_arc.sample_rate;
                         if file_runner.is_none() {
-                            if let (Some(prod), Some(rx)) =
-                                (file_prod_slot.take(), track_rx_slot.take())
-                            {
-                                let mut rx = rx;
-                                while rx.pop().is_ok() {}
-                                file_runner = try_start_file_playback_stream(
-                                    dsp_state.clone(),
-                                    track_arc.clone(),
-                                    rx,
-                                    prod,
-                                );
-                            }
+                            let (new_tx, new_rx) = RingBuffer::<Arc<DecodedTrack>>::new(8);
+                            let (new_fprod, new_fcons) = RingBuffer::<f32>::new(FILE_RING_CAPACITY);
+                            dsp_state.set_track_tx(new_tx);
+                            file_cons = new_fcons;
+                            file_runner = try_start_file_playback_stream(
+                                dsp_state.clone(),
+                                track_arc.clone(),
+                                new_rx,
+                                new_fprod,
+                            );
                         }
 
                         if let Some(ref fr) = file_runner {
@@ -2049,6 +2067,10 @@ fn main() -> eframe::Result {
                             }
                             let popped = pop_live_block_lockfree(&mut file_cons, &mut block);
                             if popped > 0 {
+                                if auto_gain_enabled {
+                                    trim = update_auto_gain_trim(&block[..popped], trim);
+                                    dsp_state.set_auto_gain_trim(trim);
+                                }
                                 analyzer.process_block(&block[..popped]);
                             } else {
                                 block.fill(0.0);
@@ -2074,15 +2096,24 @@ fn main() -> eframe::Result {
                                 let len = track_arc.samples.len();
                                 for sample in &mut block {
                                     if offline_file_pos < len {
-                                        *sample = track_arc.samples[offline_file_pos] * effective_gain;
+                                        *sample = track_arc.samples[offline_file_pos];
                                         offline_file_pos += 1;
                                     } else if should_loop && len > 0 {
                                         offline_file_pos = 0;
-                                        *sample = track_arc.samples[offline_file_pos] * effective_gain;
+                                        *sample = track_arc.samples[offline_file_pos];
                                         offline_file_pos += 1;
                                     } else {
                                         *sample = 0.0;
                                     }
+                                }
+                                if auto_gain_enabled {
+                                    trim = update_auto_gain_trim(&block, trim);
+                                    dsp_state.set_auto_gain_trim(trim);
+                                }
+                                let gain_now =
+                                    dsp_state.gain() * if auto_gain_enabled { trim } else { 1.0 };
+                                for sample in &mut block {
+                                    *sample *= gain_now;
                                 }
                             }
                             analyzer.process_block(&block);
@@ -2128,6 +2159,11 @@ fn main() -> eframe::Result {
                         *sample = raw * effective_gain;
                     }
 
+                    if auto_gain_enabled && mode != SignalMode::Off {
+                        trim = update_auto_gain_trim(&block, trim);
+                        dsp_state.set_auto_gain_trim(trim);
+                    }
+
                     analyzer.process_block(&block);
                 }
             }
@@ -2159,16 +2195,14 @@ fn main() -> eframe::Result {
             dsp_state.store_meters(&out_levels[..count], &out_peaks[..count], tick_dt);
             thread::sleep(Duration::from_millis(12));
         }
-
-        if let Some(prod) = dsp_state.take_track_tx() {
-            dsp_state.restore_track_tx(prod);
-        }
     });
 
     // Attach decoded RGBA `egui::IconData` here via `ViewportBuilder::with_icon(...)`
     // once an image/ICNS decoder is wired into the standalone crate.
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 420.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 520.0])
+            .with_min_inner_size([820.0, 420.0]),
         ..Default::default()
     };
 
